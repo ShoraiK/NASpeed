@@ -13,7 +13,7 @@ Measure the connection your TerraMaster NAS actually gets — not the one your b
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white">
   <img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-none-2fd08a?style=flat-square">
   <img alt="6 interface languages" src="https://img.shields.io/badge/UI%20languages-6-ffb52e?style=flat-square">
-  <img alt="Version 1.1.0" src="https://img.shields.io/badge/version-1.1.0-fe7d37?style=flat-square">
+  <img alt="Version 1.1.1" src="https://img.shields.io/badge/version-1.1.1-fe7d37?style=flat-square">
   <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-a32d2a?style=flat-square"></a>
 </p>
 
@@ -24,6 +24,7 @@ Measure the connection your TerraMaster NAS actually gets — not the one your b
   <a href="#how-it-works">How it works</a> ·
   <a href="#getting-started">Getting started</a> ·
   <a href="#permissions-ports-and-files">Permissions</a> ·
+  <a href="#support">Support</a> ·
   <a href="#license">License</a>
 </p>
 
@@ -250,7 +251,9 @@ NASpeed/
 ## Security and privacy
 
 - **Tied to your TOS session.** On the NAS the service listens on a Unix socket (mode `0660`) reachable only through the platform proxy. Every request must carry a valid session cookie and a matching CSRF token, or it is rejected with `401`.
+- **Non-administrator access.** NASpeed has no hardcoded administrator-only role check in its web UI or API: on TOS, access to open the application is controlled by TOS user permissions assigned in App Center, and any authorized user's active TOS session cookie and CSRF token are accepted. In standalone TCP mode there is no TOS login screen because the service runs outside the platform proxy.
 - **TCP access.** The service's production TCP listener checks the client network and the Host header. Requests that change state also require a custom header and a matching origin when one is present. Development mode (`--dev`) skips these checks and binds to loopback by default.
+- **Transparent packaged executable.** Inside the TerraMaster `.deb` package, `bin/naspeed` is a standard pure-Python 3 zipapp (`#!/usr/bin/python3`) packaged directly from `src/naspeed/` and `webui/` in this repository rather than an opaque compiled binary. You can inspect its exact contents with `python3 -m zipfile -l bin/naspeed` or `unzip -l bin/naspeed`.
 - **Hardened static files.** When the service serves the interface itself — in development mode or on a TCP port — it adds a Content-Security-Policy and `X-Content-Type-Options: nosniff`, and blocks path traversal. Inside TOS the platform's own web server serves the interface files, with its own headers.
 - **Provider connections.** The interface loads its assets from the NAS. The NAS contacts the selected provider when you look up servers or start a test. See [Third-party APIs](#third-party-apis) or open **Settings → Data and privacy → Provider connections** before either action.
 - **Private data.** Settings and history are written atomically with `0600` permissions. History can be capped, switched off or deleted at any time.
@@ -332,6 +335,12 @@ memory. The service also logs to stdout, captured by the system journal under sy
 directly from source, Python may create ignored `__pycache__/` directories; set `PYTHONDONTWRITEBYTECODE=1` to
 disable them. The browser keeps only the theme, a copy of the language (to paint the first frame), the speed unit and how many results a History page shows in local storage.
 
+### Resource requirements
+
+- **Runtime:** Python 3 (`python3`, standard library only — no third-party Python packages, external services or database engines).
+- **Systemd resource limits:** The service unit ([naspeed.service](packaging/init.d/naspeed.service)) sets `LimitNOFILE=1024`, `LimitNPROC=128`, `StartLimitBurst=5` (`StartLimitIntervalSec=60`), `TimeoutStartSec=30` and `TimeoutStopSec=10`, and deliberately omits `Restart=` / `RestartSec=` so TOS App Center controls start/stop lifecycle.
+- **Memory and storage footprint:** Measurement streams are handled purely in memory (test payloads are never written to disk). Persistent disk usage inside `/usr/local/naspeed/data/` and `/usr/local/naspeed/logs/` stays small and bounded (settings JSON, capped measurement history and rotated logs).
+
 ### After uninstalling
 
 Uninstalling from the App Center stops the service and removes its systemd unit, the program, the `webui/` folder,
@@ -345,7 +354,7 @@ To keep a copy of your results before deleting them, export them from **History*
 ## Versioning
 
 NASpeed uses plain numeric `MAJOR.MINOR.PATCH` versions, the format the TOS App Center compares to offer updates.
-The current version is **1.1.0**. Every version is described in [CHANGELOG.md](CHANGELOG.md).
+The current version is **1.1.1**. Every version is described in [CHANGELOG.md](CHANGELOG.md).
 
 - The 0.x packages used the TOS beta flag. Stable 1.x packages set that flag to `false`.
 - The version is defined once, in [`src/naspeed/__init__.py`](src/naspeed/__init__.py). It appears in Settings,
@@ -379,6 +388,12 @@ The current version is **1.1.0**. Every version is described in [CHANGELOG.md](C
   the version in the changelog; run `python tools/build.py --write-metadata` after changing any of those. Building,
   `--validate-only` and the tests fail while a copy is out of date.
 - Tests must stay offline.
+
+## Support
+
+- **Documentation:** [README.md](README.md) and [CHANGELOG.md](CHANGELOG.md)
+- **Issue tracker:** [GitHub Issues](https://github.com/ShoraiK/NASpeed/issues)
+- **Source repository:** [https://github.com/ShoraiK/NASpeed](https://github.com/ShoraiK/NASpeed)
 
 ## License
 

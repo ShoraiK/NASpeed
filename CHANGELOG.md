@@ -4,6 +4,14 @@ Notable changes in each NASpeed version, newest first. Every 0.x version is a be
 
 Each section opens with a one-line summary that the package build copies into the App Center release note, so keep that line plain text and no longer than 300 characters. The release workflow adds the whole section to the GitHub release notes, which turn every line break into a visible one, so write each paragraph and bullet on a single line.
 
+## 1.1.1
+
+Packaging metadata and documentation update for TerraMaster App Center compliance, clarifying non-administrator access, resource requirements, support channels, and package inspectability.
+
+### Documentation
+
+- Clarified non-administrator TOS session access, system resource requirements, inspectable Python zipapp packaging (`bin/naspeed`), and GitHub support channels in `README.md`.
+
 ## 1.1.0
 
 Major UX, performance and hardening release: modular web interface, live phase progress and copyable summaries, automatic Gbps units, hardened HTTP server with bounded concurrency, durable directory fsync and cgroup-aware TLS worker limits.
