@@ -15,7 +15,7 @@ import sys
 import time
 
 from . import log
-from .engine import netutil
+from .engine import netinfo, netutil
 from .engine.runner import TestRunner
 from .providers import Context, ProviderError, build_registry
 from .store import Store
@@ -46,8 +46,10 @@ def _fmt_speed(mbps):
 
 
 def _list_servers(provider, args):
+    src = getattr(args, "source_ip", "")
     try:
-        servers = provider.list_servers(Context(ip_version=args.ip_version))
+        ctx = Context(ip_version=args.ip_version, source_ip=src) if src else Context(ip_version=args.ip_version)
+        servers = provider.list_servers(ctx)
     except (ProviderError, netutil.NetError) as exc:
         _out("error: %s" % exc)
         return 1
@@ -75,6 +77,17 @@ def run(command, cfg, args):
                 info["id"], info["name"], info["official_api"], info["notice"] or "-"))
         return 0
 
+    src_ip, _src_fam, src_err = netinfo.validate_source_ip(getattr(args, "source_ip", ""))
+    if src_err:
+        _out("error: invalid --source-ip (%s)" % src_err)
+        return 2
+    if src_ip:
+        try:
+            netutil.effective_ip_version(args.ip_version, src_ip)
+        except netutil.NetError as exc:
+            _out("error: %s" % exc)
+            return 2
+
     provider = registry.get(args.provider)
     if provider is None:
         _out("unknown provider %r; try: %s" % (args.provider, ", ".join(registry)))
@@ -91,9 +104,15 @@ def run(command, cfg, args):
 
     store = Store("", persistent=False)
     runner = TestRunner(cfg, store, registry)
-    runner.start(provider.id, args.server, {
-        "duration": args.duration, "connections": args.connections, "ip_version": args.ip_version,
-    })
+    opts = {
+        "mode": getattr(args, "mode", "full"),
+        "duration": args.duration,
+        "connections": args.connections,
+        "ip_version": args.ip_version,
+    }
+    if src_ip:
+        opts["source_ip"] = src_ip
+    runner.start(provider.id, args.server, opts)
     last_phase = None
     last_print = 0.0
     try:
@@ -138,16 +157,47 @@ def run(command, cfg, args):
         return 0
     ping = result["ping"]
     _out("")
-    _out("ping      %s ms (low %s, high %s, jitter %s)" % (
-        _fmt_ms(ping["latency"]), _fmt_ms(ping["low"]), _fmt_ms(ping["high"]), _fmt_ms(ping["jitter"])))
+    _out("ping      %s ms (p95 %s, low %s, high %s, jitter %s)" % (
+        _fmt_ms(ping["latency"]), _fmt_ms(ping.get("p95")), _fmt_ms(ping["low"]),
+        _fmt_ms(ping["high"]), _fmt_ms(ping["jitter"])))
     for direction in ("download", "upload"):
-        data = result[direction]
-        _out("%-9s %-12s peak %-12s %d conns, %.1f MB in %.1f s, loaded ping %s ms, errors %d" % (
+        data = result.get(direction)
+        if not data:
+            continue
+        extras = []
+        if data.get("latency_p95") is not None:
+            extras.append("p95 %s ms" % _fmt_ms(data["latency_p95"]))
+        tcp = data.get("tcp")
+        if tcp and tcp.get("retrans"):
+            extras.append("retrans %d" % tcp["retrans"])
+        if data.get("server_mbps") is not None:
+            extras.append("server %s" % _fmt_speed(data["server_mbps"]))
+        extra_str = (", " + ", ".join(extras)) if extras else ""
+        _out("%-9s %-12s peak %-12s %d conns, %.1f MB in %.1f s, loaded ping %s ms, errors %d%s" % (
             direction, _fmt_speed(data["mbps"]), _fmt_speed(data["peak_mbps"]), data["streams"],
-            data["measured_bytes"] / 1e6, data["seconds"], _fmt_ms(data["latency"]), data["errors"]))
+            data["measured_bytes"] / 1e6, data["seconds"], _fmt_ms(data["latency"]), data["errors"], extra_str))
         load = data.get("cpu")
         if load:
             _out("%-9s NAS CPU %s%%, busiest core %s%%%s" % (
                 "", load["busy"], "-" if load["peak_core"] is None else load["peak_core"],
                 "; the NAS may have limited this result (%s)" % load["limit"] if load["limit"] else ""))
+    bloat = result.get("bufferbloat")
+    if bloat:
+        _out("bloat     %s (+%s ms)" % (bloat["grade"], _fmt_ms(bloat["delta_ms"])))
+    nic = result.get("nic")
+    if nic:
+        nic_parts = [nic.get("name") or "-"]
+        if nic.get("speed_mbps"):
+            nic_parts.append("%d Mbps" % nic["speed_mbps"])
+        if nic.get("duplex"):
+            nic_parts.append(nic["duplex"])
+        if nic.get("warnings"):
+            nic_parts.append("warnings: %s" % ",".join(nic["warnings"]))
+        _out("nic       %s" % ", ".join(nic_parts))
+    sla = result.get("sla")
+    if sla:
+        sla_note = sla.get("status", "ok")
+        if sla.get("breaches"):
+            sla_note += " (%s)" % ", ".join(sla["breaches"])
+        _out("sla       %s" % sla_note)
     return 0

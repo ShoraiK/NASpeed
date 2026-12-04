@@ -29,6 +29,9 @@ class Cloudflare(Provider):
     selectable_servers = False
 
     def _endpoint(self, ctx):
+        src = getattr(ctx, "source_ip", "")
+        if src:
+            return netutil.pin_endpoint("https", HOST, 443, ctx.ip_version, source_ip=src)
         return netutil.pin_endpoint("https", HOST, 443, ctx.ip_version)
 
     def _get(self, endpoint, path):
@@ -78,8 +81,10 @@ class Cloudflare(Provider):
             server, _client = self._describe_connection(endpoint)
             return [server]
 
+        src = getattr(ctx, "source_ip", "")
+        key = ("servers", ctx.ip_version, src) if src else ("servers", ctx.ip_version)
         try:
-            servers = self._cached(("servers", ctx.ip_version), load)
+            servers = self._cached(key, load)
         except netutil.NetError as exc:
             raise ProviderError("provider_unavailable", exc.detail)
         return [dict(s) for s in servers]

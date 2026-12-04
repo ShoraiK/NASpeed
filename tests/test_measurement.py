@@ -17,7 +17,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from naspeed.config import Config, detect_launcher
-from naspeed.engine import netutil, runner, transfer
+from naspeed.engine import netinfo, netutil, runner, sla, transfer
 from naspeed.providers import Context
 from naspeed.providers.base import HttpSession, Provider, ProviderError
 from naspeed.providers.ookla import Ookla
@@ -261,3 +261,150 @@ class ProviderCacheTests(unittest.TestCase):
             provider.list_servers(Context(), "local")
             now.return_value = 900
             self.assertEqual(provider.open(Context(), "42").endpoint, endpoint)
+
+
+class Fase1EngineTests(unittest.TestCase):
+    def test_partial_modes_download_and_ping(self):
+        endpoint = netutil.Endpoint("http", "localhost", 8080, "127.0.0.1", socket.AF_INET)
+        session = HttpSession({"id": "local", "name": "Local"}, endpoint, download_path="/dl",
+                              upload_path="/ul", download_size=1 << 20, upload_size=1 << 20)
+        provider = Provider()
+        provider.id = "local"
+        provider.name = "Local"
+        provider.open = lambda _ctx, _srv: session
+        cfg = Config(worker_mode="thread")
+        store = Store("", persistent=False)
+        test = runner.TestRunner(cfg, store, {"local": provider})
+
+        ping_samples = [10.0, 11.0, 12.0, 15.0]
+        loaded_down = {"latency": 22.0, "p95": 28.0, "mbps": 500.0, "bytes": 1000,
+                       "measured_bytes": 900, "seconds": 1.0, "peak_mbps": 550.0, "streams": 4}
+        with mock.patch.object(runner.latency, "measure", return_value=(ping_samples, 4)), \
+                mock.patch.object(test, "_transfer", return_value=dict(loaded_down)) as transfer_mock:
+            test.start("local", options={"mode": "download", "duration": "quick"})
+            test._thread.join(5)
+        snap = test.snapshot()
+        self.assertEqual(snap["status"], "done")
+        self.assertEqual(transfer_mock.call_args_list[0][0][0], "download")
+        self.assertEqual(transfer_mock.call_count, 1)
+        res = snap["result"]
+        self.assertEqual(res["mode"], "download")
+        self.assertIsNotNone(res["download"])
+        self.assertIsNone(res["upload"])
+        self.assertEqual(res["ping"]["p95"], 14.55)
+        self.assertEqual(res["bufferbloat"]["grade"], "A")
+        self.assertEqual(res["bufferbloat"]["delta_ms"], 10.5)
+
+        with mock.patch.object(runner.latency, "measure", return_value=(ping_samples, 4)), \
+                mock.patch.object(test, "_transfer") as transfer_mock:
+            test.start("local", options={"mode": "ping", "duration": "quick"})
+            test._thread.join(5)
+        snap = test.snapshot()
+        transfer_mock.assert_not_called()
+        self.assertEqual(snap["result"]["mode"], "ping")
+        self.assertIsNone(snap["result"]["download"])
+        self.assertIsNone(snap["result"]["upload"])
+        self.assertIsNone(snap["result"]["bufferbloat"])
+        self.assertEqual(store.history_count(), 2)
+
+    def test_mlab_server_side_throughput_extracted_in_finalize(self):
+        cfg = Config(worker_mode="thread")
+        store = Store("", persistent=False)
+        test = runner.TestRunner(cfg, store, {})
+        test._state = {"id": "mlab-1", "upload": {}}
+        fake_snap = mock.Mock(
+            info={"server_bytes_received": 125_000_000, "server_elapsed_us": 10_000_000,
+                  "server_bytes_retrans": 4096, "min_rtt_ms": 9.5},
+            tcp={"retrans": 2, "segs_out": 100, "retrans_pct": 2.0},
+            errors=0, finished=False, last_error=""
+        )
+        fake_pool = mock.Mock(streams=1)
+        fake_pool.snapshot.return_value = fake_snap
+        session = mock.Mock(self_terminating=True)
+        out = test._finalize_transfer(
+            "upload", session, fake_pool, {"latency": 18.0, "p95": 24.0, "jitter": 1.2},
+            (10.0, 130_000_000), fake_snap, (1.0, 10_000_000), (1.5, 20_000_000),
+            110.0, [[1.5, 100.0]], None, None, {"retrans": 0, "segs_out": 10}, fake_snap.tcp
+        )
+        self.assertEqual(out["server_mbps"], 100.0)
+        self.assertEqual(out["server_bytes"], 125_000_000)
+        self.assertEqual(out["server_retrans_bytes"], 4096)
+        self.assertEqual(out["latency_p95"], 24.0)
+        self.assertEqual(out["tcp"]["retrans"], 2)
+
+    def test_compare_runs_sequentially_and_survives_single_provider_failure(self):
+        endpoint = netutil.Endpoint("http", "localhost", 8080, "127.0.0.1", socket.AF_INET)
+        ok_session = HttpSession({"id": "ok", "name": "OK"}, endpoint, download_path="/dl",
+                                 upload_path="/ul", download_size=1 << 20, upload_size=1 << 20)
+
+        def make_prov(pid, fail=False):
+            p = Provider()
+            p.id = pid
+            p.name = pid.upper()
+            if fail:
+                def explode(_ctx, _srv):
+                    raise ProviderError("provider_unavailable", "down")
+                p.open = explode
+            else:
+                p.open = lambda _ctx, _srv: ok_session
+            return p
+
+        registry = {"a": make_prov("a"), "b": make_prov("b", fail=True), "c": make_prov("c")}
+        test = runner.TestRunner(Config(worker_mode="thread"), Store("", persistent=False), registry)
+        fake_dir = {"mbps": 250.0, "bytes": 1000, "measured_bytes": 900, "seconds": 1.0,
+                    "peak_mbps": 280.0, "streams": 4, "latency": 18.0, "latency_p95": 22.0}
+        with mock.patch.object(runner.latency, "measure", return_value=([10.0, 12.0], 2)), \
+                mock.patch.object(test, "_transfer", return_value=dict(fake_dir)):
+            test.start_compare(["a", "b", "c"], options={"mode": "full", "duration": "quick"})
+            test._thread.join(5)
+        snap = test.snapshot()
+        self.assertEqual(snap["status"], "done")
+        cmp_data = snap["compare"]
+        self.assertTrue(cmp_data["done"])
+        self.assertEqual([r["provider"] for r in cmp_data["results"]], ["a", "c"])
+        self.assertEqual(cmp_data["errors"]["b"]["code"], "provider_unavailable")
+        self.assertEqual(test.store.history_count(), 2)
+
+
+class Fase2RunnerIntegrationTests(unittest.TestCase):
+    def test_runner_records_trigger_nic_sla_and_dispatches_webhook(self):
+        endpoint = netutil.Endpoint("http", "localhost", 8080, "127.0.0.1", socket.AF_INET)
+        session = HttpSession({"id": "local", "name": "Local"}, endpoint, download_path="/dl",
+                              upload_path="/ul", download_size=1 << 20, upload_size=1 << 20)
+        provider = Provider()
+        provider.id = "local"
+        provider.name = "Local"
+        provider.open = lambda _ctx, _srv: session
+        cfg = Config(worker_mode="thread")
+        store = Store("", persistent=False)
+        store.update_settings({
+            "sla_download_mbps": 1000, "sla_upload_mbps": 500, "sla_warn_pct": 80,
+            "webhook_enabled": True, "webhook_url": "https://hooks.example.com/123",
+        })
+        test = runner.TestRunner(cfg, store, {"local": provider})
+        fake_iface = {"name": "eth0", "speed_mbps": 1000, "duplex": "full", "mtu": 1500, "warnings": []}
+        fake_down = {"mbps": 600.0, "bytes": 1000, "measured_bytes": 900, "seconds": 1.0,
+                     "peak_mbps": 650.0, "streams": 4, "latency": 12.0, "latency_p95": 15.0}
+        fake_up = {"mbps": 450.0, "bytes": 800, "measured_bytes": 700, "seconds": 1.0,
+                   "peak_mbps": 480.0, "streams": 4, "latency": 14.0, "latency_p95": 18.0}
+        with mock.patch.object(netinfo, "find_interface", return_value=fake_iface), \
+                mock.patch.object(netinfo, "snapshot_counters", side_effect=[
+                    {"rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0},
+                    {"rx_errors": 1, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0},
+                ]), \
+                mock.patch.object(runner.latency, "measure", return_value=([10.0, 11.0], 2)), \
+                mock.patch.object(test, "_transfer", side_effect=[dict(fake_down), dict(fake_up)]), \
+                mock.patch.object(sla, "dispatch_async") as dispatch_mock:
+            test.start("local", options={"mode": "full", "duration": "quick"}, trigger="scheduled")
+            test._thread.join(5)
+        snap = test.snapshot()
+        self.assertEqual(snap["status"], "done")
+        self.assertEqual(snap["trigger"], "scheduled")
+        res = snap["result"]
+        self.assertEqual(res["trigger"], "scheduled")
+        self.assertEqual(res["nic"]["name"], "eth0")
+        self.assertEqual(res["nic"]["errors_delta"], 1)
+        self.assertIn("nic_errors", res["nic"]["warnings"])
+        self.assertEqual((res["sla"]["status"], res["sla"]["breaches"]), ("below", ["download"]))
+        dispatch_mock.assert_called_once()
+        self.assertEqual(dispatch_mock.call_args[1]["event"], "result")

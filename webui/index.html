@@ -15,6 +15,7 @@
 <script src="./startup.js?v=__VERSION__" defer></script>
 <script src="./format.js?v=__VERSION__" defer></script>
 <script src="./api.js?v=__VERSION__" defer></script>
+<script src="./lan.js?v=__VERSION__" defer></script>
 <script src="./charts.js?v=__VERSION__" defer></script>
 <script src="./history.js?v=__VERSION__" defer></script>
 <script src="./settings.js?v=__VERSION__" defer></script>
@@ -37,9 +38,10 @@
       <h1 class="wordmark">NASpeed</h1>
       <div class="nav-right">
         <nav class="links" id="nav" data-i18n-attr="aria-label:nav.label">
-          <button type="button" data-view="test" data-i18n="nav.test" aria-current="page">Test</button>
-          <button type="button" data-view="history" data-i18n="nav.history">History</button>
-          <button type="button" data-view="settings" data-i18n="nav.settings">Settings</button>
+          <button type="button" data-view="test" data-i18n="nav.test" aria-current="page" aria-keyshortcuts="1">Test</button>
+          <button type="button" data-view="history" data-i18n="nav.history" aria-keyshortcuts="2">History</button>
+          <button type="button" data-view="monitor" data-i18n="nav.monitor" aria-keyshortcuts="3">Monitor</button>
+          <button type="button" data-view="settings" data-i18n="nav.settings" aria-keyshortcuts="4">Settings</button>
         </nav>
         <div class="prefs">
           <button type="button" class="icon-btn" id="theme-toggle" aria-label="Theme">
@@ -50,7 +52,7 @@
         </div>
       </div>
     </div>
-    <button type="button" class="tile action" id="action" data-i18n="action.start">Start test</button>
+    <button type="button" class="tile action" id="action" data-i18n="action.start" aria-keyshortcuts="r">Start test</button>
   </header>
 
   <main id="main" tabindex="-1">
@@ -78,7 +80,9 @@
           <p class="note" id="status-sub"></p>
         </div>
         <div class="status-actions" id="status-actions" hidden>
+          <button type="button" class="btn" id="status-compare" data-i18n="compare.view" hidden>View comparison</button>
           <button type="button" class="btn" id="status-unpin" data-i18n="status.unpin" hidden>Back to latest</button>
+          <button type="button" class="btn" id="status-share" data-i18n="share.open" hidden>Share card</button>
           <button type="button" class="btn" id="status-copy" data-i18n="action.copy" hidden>Copy summary</button>
         </div>
       </div>
@@ -103,6 +107,13 @@
           <p class="figure" id="ping-value">0</p>
           <p class="caption" data-i18n="ping.caption">ms latency</p>
           <p class="facts" id="ping-facts"></p>
+          <div class="bloat-pill" id="ping-bloat" hidden>
+            <span class="bloat-grade" id="ping-bloat-grade"></span>
+            <span class="bloat-info">
+              <span class="bloat-label" id="ping-bloat-label" data-i18n="compare.col.bloat">Bufferbloat</span>
+              <span class="bloat-meta" id="ping-bloat-meta"></span>
+            </span>
+          </div>
         </div>
         <svg class="trace" id="ping-bars" viewBox="0 0 120 100" preserveAspectRatio="none" role="img" data-i18n-attr="aria-label:trace.ping"></svg>
       </article>
@@ -114,7 +125,11 @@
           <p class="statement" id="server-name"></p>
           <p class="note" id="server-sub"></p>
         </div>
-        <button type="button" class="btn" id="server-change" data-i18n="server.change">Change</button>
+        <div class="server-actions">
+          <button type="button" class="btn" id="lan-open" data-i18n="lan.open">LAN test</button>
+          <button type="button" class="btn" id="compare-open" data-i18n="compare.open">Compare</button>
+          <button type="button" class="btn" id="server-change" data-i18n="server.change">Change</button>
+        </div>
       </div>
 
       <div class="tile t-route" id="tile-route">
@@ -151,11 +166,28 @@
         <p class="note" id="h-limit"></p>
         <div class="h-actions">
           <div class="h-filter-row">
+            <select class="field" id="h-range-filter" name="history-range" autocomplete="off" data-i18n-attr="aria-label:hist.filter.range">
+              <option value="all" data-i18n="hist.range.all">All time</option>
+              <option value="24h" data-i18n="hist.range.24h">24h</option>
+              <option value="7d" data-i18n="hist.range.7d">7d</option>
+              <option value="30d" data-i18n="hist.range.30d">30d</option>
+            </select>
+            <select class="field" id="h-trigger-filter" name="history-trigger" autocomplete="off" data-i18n-attr="aria-label:hist.filter.trigger">
+              <option value="all" data-i18n="hist.trigger.all">All runs</option>
+              <option value="manual" data-i18n="hist.trigger.manual">Manual</option>
+              <option value="scheduled" data-i18n="hist.trigger.scheduled">Scheduled</option>
+            </select>
             <select class="field" id="h-filter" name="history-provider" autocomplete="off" data-i18n-attr="aria-label:hist.col.provider"></select>
+            <select class="field" id="h-server-filter" name="history-server" autocomplete="off" data-i18n-attr="aria-label:hist.col.server"></select>
             <button type="button" class="btn h-filter-clear" id="h-filter-clear" data-i18n="hist.filter.clear" hidden>Clear filter</button>
           </div>
+          <button type="button" class="btn" id="h-compare-open" data-i18n="hist.compare.open" hidden>Compare 2</button>
           <button type="button" class="btn" id="h-export" data-i18n="hist.export">Export CSV</button>
           <a class="btn" id="h-download" download="naspeed-history.csv" data-i18n="hist.download" hidden>Download CSV</a>
+          <button type="button" class="btn" id="h-export-json" data-i18n="hist.export_json">Export JSON</button>
+          <a class="btn" id="h-download-json" download="naspeed-history.json" data-i18n="hist.download_json" hidden>Download JSON</a>
+          <button type="button" class="btn" id="h-import-json" data-i18n="hist.import_json">Import JSON</button>
+          <input type="file" id="h-import-file" accept=".json,application/json" hidden>
           <button type="button" class="btn btn-danger" id="h-clear" data-i18n="hist.clear">Delete all</button>
         </div>
       </div>
@@ -170,6 +202,33 @@
           <button type="button" class="pg" id="h-chart-prev" data-i18n-attr="aria-label:hist.chart.prev">‹</button>
           <button type="button" class="pg" id="h-chart-next" data-i18n-attr="aria-label:hist.chart.next">›</button>
         </div>
+      </div>
+      <div class="tile h-trends" id="h-trends" hidden>
+        <div class="h-trends-head">
+          <div class="h-trends-title">
+            <h3 data-i18n="hist.trend.title">Trends</h3>
+            <div class="trend-legend" aria-hidden="true">
+              <span class="trend-key"><i class="trend-swatch trend-swatch-down"></i><span data-i18n="hist.col.down">Download</span></span>
+              <span class="trend-key"><i class="trend-swatch trend-swatch-up"></i><span data-i18n="hist.col.up">Upload</span></span>
+            </div>
+          </div>
+          <select class="field" id="h-trend-mode" name="history-trend" autocomplete="off" data-i18n-attr="aria-label:hist.trend.title">
+            <option value="hour" data-i18n="hist.trend.hourly">By hour</option>
+            <option value="day" data-i18n="hist.trend.daily">By day</option>
+          </select>
+        </div>
+        <div class="trend-plot">
+          <div class="trend-y" id="h-trend-y" aria-hidden="true">
+            <span id="h-trend-ymax"></span>
+            <span id="h-trend-ymid"></span>
+            <span>0</span>
+          </div>
+          <div class="trend-canvas">
+            <svg class="trend-svg" id="h-trend-svg" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" tabindex="0" data-i18n-attr="aria-label:hist.trend.title"></svg>
+            <div class="trend-axis" id="h-trend-axis" aria-hidden="true"></div>
+          </div>
+        </div>
+        <p class="note h-trend-note" id="h-trend-note"></p>
       </div>
       <div class="tile h-table">
         <table>
@@ -212,8 +271,126 @@
       </div>
     </section>
 
+    <!-- Monitor: automation, SLA alerts and NAS network interfaces -->
+    <section class="board board-monitor" id="view-monitor" hidden aria-label="Monitor" data-i18n-attr="aria-label:nav.monitor">
+      <div class="tile s-tile s-half s-schedule">
+        <h2 class="statement" data-i18n="set.sched.title">Scheduled tests</h2>
+        <p class="note" data-i18n="set.sched.help"></p>
+        <div class="switch-row">
+          <button type="button" class="switch" id="set-sched-enabled" role="switch" aria-checked="false" data-i18n-attr="aria-label:set.sched.enable">
+            <span class="switch-knob" aria-hidden="true"></span>
+          </button>
+          <span class="switch-state" id="set-sched-enabled-state" aria-hidden="true"></span>
+        </div>
+        <div class="sched-grid">
+          <div class="sched-field sched-interval">
+            <span class="note" data-i18n="set.sched.interval">Interval</span>
+            <div class="seg" id="set-sched-interval" role="radiogroup" data-i18n-attr="aria-label:set.sched.interval"></div>
+          </div>
+          <label class="sched-field">
+            <span class="note" data-i18n="set.sched.provider">Provider</span>
+            <select class="field" id="set-sched-provider" name="sched-provider" autocomplete="off" data-i18n-attr="aria-label:set.sched.provider"></select>
+          </label>
+          <label class="sched-field">
+            <span class="note" data-i18n="set.sched.server">Server</span>
+            <input class="field" id="set-sched-server" name="sched-server" type="text" maxlength="128" autocomplete="off" spellcheck="false" list="sched-server-list" data-i18n-attr="placeholder:set.sched.serverAuto;aria-label:set.sched.server">
+            <datalist id="sched-server-list"></datalist>
+          </label>
+          <label class="sched-field">
+            <span class="note" data-i18n="set.mode">Test mode</span>
+            <select class="field" id="set-sched-mode" name="sched-mode" autocomplete="off" data-i18n-attr="aria-label:set.mode"></select>
+          </label>
+          <label class="sched-field">
+            <span class="note" data-i18n="set.duration">Measurement length</span>
+            <select class="field" id="set-sched-duration" name="sched-duration" autocomplete="off" data-i18n-attr="aria-label:set.duration"></select>
+          </label>
+          <label class="sched-field">
+            <span class="note" data-i18n="set.sched.budget">Monthly budget (GB)</span>
+            <input class="field field-number" id="set-sched-budget" name="sched-budget" type="number" inputmode="numeric" autocomplete="off" min="0" max="10000" step="1" data-i18n-attr="aria-label:set.sched.budget">
+          </label>
+        </div>
+        <div class="switch-row">
+          <button type="button" class="switch" id="set-sched-defer" role="switch" aria-checked="true" data-i18n-attr="aria-label:set.sched.defer">
+            <span class="switch-knob" aria-hidden="true"></span>
+          </button>
+          <label class="switch-label" for="set-sched-defer" data-i18n="set.sched.defer">Defer while NAS is busy</label>
+          <span class="switch-state" id="set-sched-defer-state" aria-hidden="true"></span>
+        </div>
+        <p class="note sched-status" id="sched-status" role="status" aria-live="polite"></p>
+      </div>
+      <div class="tile s-tile s-half s-sla">
+        <h2 class="statement" data-i18n="set.sla.title">SLA thresholds &amp; webhooks</h2>
+        <p class="note" data-i18n="set.sla.help"></p>
+        <div class="sla-grid">
+          <label class="sched-field">
+            <span class="note" data-i18n="set.sla.down">Min download (Mbps)</span>
+            <input class="field field-number" id="set-sla-down" name="sla-down" type="number" inputmode="decimal" autocomplete="off" min="0" max="100000" step="any" data-i18n-attr="aria-label:set.sla.down">
+          </label>
+          <label class="sched-field">
+            <span class="note" data-i18n="set.sla.up">Min upload (Mbps)</span>
+            <input class="field field-number" id="set-sla-up" name="sla-up" type="number" inputmode="decimal" autocomplete="off" min="0" max="100000" step="any" data-i18n-attr="aria-label:set.sla.up">
+          </label>
+          <label class="sched-field">
+            <span class="note" data-i18n="set.sla.ping">Max latency (ms)</span>
+            <input class="field field-number" id="set-sla-ping" name="sla-ping" type="number" inputmode="decimal" autocomplete="off" min="0" max="10000" step="any" data-i18n-attr="aria-label:set.sla.ping">
+          </label>
+          <label class="sched-field">
+            <span class="note" data-i18n="set.sla.pct">Alert threshold (%)</span>
+            <input class="field field-number" id="set-sla-pct" name="sla-pct" type="number" inputmode="numeric" autocomplete="off" min="10" max="100" step="1" data-i18n-attr="aria-label:set.sla.pct">
+          </label>
+        </div>
+        <div class="switch-row">
+          <button type="button" class="switch" id="set-webhook-enabled" role="switch" aria-checked="false" data-i18n-attr="aria-label:set.webhook.enable">
+            <span class="switch-knob" aria-hidden="true"></span>
+          </button>
+          <label class="switch-label" for="set-webhook-enabled" data-i18n="set.webhook.enable">Webhook notifications</label>
+          <span class="switch-state" id="set-webhook-enabled-state" aria-hidden="true"></span>
+        </div>
+        <div class="webhook-row">
+          <input class="field" id="set-webhook-url" name="webhook-url" type="url" maxlength="512" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder:set.webhook.url;aria-label:set.webhook.url">
+          <button type="button" class="btn" id="webhook-save" data-i18n="set.webhook.save">Save</button>
+          <button type="button" class="btn btn-ink" id="webhook-test" data-i18n="set.webhook.test">Send test</button>
+        </div>
+        <div class="sched-grid">
+          <div class="sched-field sched-full">
+            <span class="note" data-i18n="set.webhook.on">Send when</span>
+            <div class="seg" id="set-webhook-on" role="radiogroup" data-i18n-attr="aria-label:set.webhook.on"></div>
+          </div>
+          <div class="sched-field sched-full">
+            <span class="note" data-i18n="set.webhook.format">Payload format</span>
+            <div class="seg" id="set-webhook-format" role="radiogroup" data-i18n-attr="aria-label:set.webhook.format"></div>
+          </div>
+        </div>
+        <p class="note webhook-status" id="webhook-status" role="status" aria-live="polite"></p>
+      </div>
+      <div class="tile s-tile s-full s-net">
+        <div class="net-head">
+          <h2 class="statement" data-i18n="set.net.title">Network interfaces &amp; source IP</h2>
+          <div class="net-actions">
+            <button type="button" class="btn" id="mon-lan-open" data-i18n="lan.open">LAN test</button>
+            <button type="button" class="btn" id="net-refresh" data-i18n="servers.refresh">Refresh</button>
+          </div>
+        </div>
+        <p class="note" data-i18n="set.net.help"></p>
+        <label class="sched-field">
+          <span class="note" data-i18n="set.net.source">Source IP binding</span>
+          <select class="field" id="set-source-ip" name="source-ip" autocomplete="off" data-i18n-attr="aria-label:set.net.source"></select>
+        </label>
+        <div class="nic-list" id="net-ifaces"></div>
+        <p class="note" id="net-empty" hidden data-i18n="set.net.empty"></p>
+      </div>
+      <div class="mon-foot">
+        <p class="note mon-status" id="mon-status" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+
     <!-- Settings -->
     <section class="board board-settings" id="view-settings" hidden aria-label="Settings" data-i18n-attr="aria-label:nav.settings">
+      <div class="tile s-tile">
+        <h2 class="statement" data-i18n="set.mode">Test mode</h2>
+        <p class="note" data-i18n="set.mode.help"></p>
+        <div class="seg" id="set-mode" role="radiogroup" data-i18n-attr="aria-label:set.mode"></div>
+      </div>
       <div class="tile s-tile">
         <h2 class="statement" data-i18n="set.duration">Measurement length</h2>
         <p class="note" data-i18n="set.duration.help"></p>
@@ -263,7 +440,26 @@
         <h2 class="statement" data-i18n="about.how.title">How NASpeed measures</h2>
         <p data-i18n="about.how.body"></p>
       </div>
-      <div class="tile s-tile s-text">
+      <div class="tile s-tile s-wide s-custom">
+        <h2 class="statement" data-i18n="set.custom">Custom LibreSpeed servers</h2>
+        <p class="note" data-i18n="set.custom.help"></p>
+        <div class="custom-list" id="custom-srv-list"></div>
+        <div class="custom-form">
+          <input class="field" id="custom-srv-name" name="custom-srv-name" type="text" maxlength="80" autocomplete="off" data-i18n-attr="placeholder:set.custom.name;aria-label:set.custom.name">
+          <input class="field" id="custom-srv-url" name="custom-srv-url" type="url" maxlength="256" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder:set.custom.url;aria-label:set.custom.url">
+          <button type="button" class="btn btn-ink" id="custom-srv-add" data-i18n="set.custom.add">Add server</button>
+        </div>
+        <details class="custom-adv">
+          <summary data-i18n="set.custom.paths">Endpoint paths (optional)</summary>
+          <div class="custom-paths">
+            <input class="field" id="custom-srv-dl" name="custom-srv-dl" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="backend/garbage.php" data-i18n-attr="aria-label:set.custom.dl">
+            <input class="field" id="custom-srv-ul" name="custom-srv-ul" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="backend/empty.php" data-i18n-attr="aria-label:set.custom.ul">
+            <input class="field" id="custom-srv-ip" name="custom-srv-ip" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="backend/getIP.php" data-i18n-attr="aria-label:set.custom.ip">
+          </div>
+        </details>
+        <p class="note custom-err" id="custom-srv-err" role="status" aria-live="polite"></p>
+      </div>
+      <div class="tile s-tile s-text s-privacy">
         <h2 class="statement" data-i18n="about.data.title">Data and privacy</h2>
         <p data-i18n="about.data.body"></p>
         <details class="provider-privacy">
@@ -277,6 +473,8 @@
             <dd><code>librespeed.org/backend-servers/servers.php · getIpURL · dlURL · ulURL</code><p data-i18n="privacy.librespeed"></p></dd>
             <dt>M-Lab</dt>
             <dd><code>locate.measurementlab.net/v2/nearest/ndt/ndt7 · /ndt/v7/download · /ndt/v7/upload</code><p data-i18n="privacy.mlab"></p></dd>
+            <dt data-i18n="privacy.webhooks.term">Webhooks</dt>
+            <dd><p data-i18n="privacy.webhooks"></p></dd>
           </dl>
         </details>
       </div>
@@ -290,7 +488,11 @@
           <label class="switch-label" for="set-notice" data-i18n="set.notice">Warn before every M-Lab test</label>
         </div>
       </div>
-      <div class="tile s-tile s-version">
+      <div class="tile s-tile s-half s-text">
+        <h2 class="statement" data-i18n="about.shortcuts.title">Keyboard shortcuts</h2>
+        <p data-i18n="about.shortcuts.body"></p>
+      </div>
+      <div class="tile s-tile s-half s-version">
         <p class="statement" id="about-version">NASpeed</p>
         <p class="note" id="about-mode"></p>
         <p class="note">Copyright 2026 NASpeed contributors</p>
@@ -311,6 +513,135 @@
     </div>
     <input class="field" id="servers-q" name="server-search" type="search" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder:servers.search;aria-label:servers.search">
     <div class="rows" id="servers-list" role="radiogroup" aria-labelledby="dlg-servers-title"></div>
+  </dialog>
+
+  <!-- Multi-provider comparison -->
+  <dialog class="dlg" id="dlg-compare" aria-labelledby="dlg-compare-title">
+    <div class="dlg-head">
+      <h2 class="statement" id="dlg-compare-title" data-i18n="compare.title">Compare providers</h2>
+      <div class="dlg-head-actions">
+        <button type="button" class="btn" id="compare-copy" data-i18n="action.copy" hidden>Copy summary</button>
+        <button type="button" class="btn" data-close data-i18n="dialog.close">Close</button>
+      </div>
+    </div>
+    <div class="dlg-body compare-body">
+      <p class="note" id="compare-sub" data-i18n="compare.help">Run providers sequentially with the same measurement settings.</p>
+      <div class="compare-picks" id="compare-picks"></div>
+      <div class="compare-table-wrap" id="compare-table-wrap" hidden>
+        <table class="compare-table">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="hist.col.provider">Provider</th>
+              <th scope="col" class="num" data-i18n="hist.col.down">Download</th>
+              <th scope="col" class="num" data-i18n="hist.col.up">Upload</th>
+              <th scope="col" class="num" data-i18n="hist.col.ping">Latency</th>
+              <th scope="col" data-i18n="compare.col.bloat">Bufferbloat</th>
+            </tr>
+          </thead>
+          <tbody id="compare-body"></tbody>
+        </table>
+      </div>
+      <p class="note" id="compare-status" role="status" aria-live="polite"></p>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-ink" id="compare-start" data-i18n="compare.start">Start comparison</button>
+    </div>
+  </dialog>
+
+  <!-- Client <-> NAS LAN test -->
+  <dialog class="dlg" id="dlg-lan" aria-labelledby="dlg-lan-title">
+    <div class="dlg-head">
+      <h2 class="statement" id="dlg-lan-title" data-i18n="lan.title">Local network test</h2>
+      <div class="dlg-head-actions">
+        <button type="button" class="btn" id="lan-copy" data-i18n="action.copy" hidden>Copy summary</button>
+        <button type="button" class="btn" data-close data-i18n="dialog.close">Close</button>
+      </div>
+    </div>
+    <div class="dlg-body lan-body">
+      <p class="note" id="lan-sub" data-i18n="lan.help"></p>
+      <div class="lan-grid">
+        <div class="lan-metric">
+          <span class="note" data-i18n="hist.col.down">Download</span>
+          <strong class="lan-val" id="lan-down-val">—</strong>
+        </div>
+        <div class="lan-metric">
+          <span class="note" data-i18n="hist.col.up">Upload</span>
+          <strong class="lan-val" id="lan-up-val">—</strong>
+        </div>
+        <div class="lan-metric">
+          <span class="note" data-i18n="hist.col.ping">Latency</span>
+          <strong class="lan-val" id="lan-ping-val">—</strong>
+        </div>
+      </div>
+      <div class="lan-bar"><div class="lan-bar-fill" id="lan-progress"></div></div>
+      <p class="note" id="lan-status" role="status" aria-live="polite"></p>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-ink" id="lan-start" data-i18n="lan.start">Start LAN test</button>
+    </div>
+  </dialog>
+
+  <!-- History 2-measurement comparison -->
+  <dialog class="dlg" id="dlg-hist-compare" aria-labelledby="dlg-hc-title">
+    <div class="dlg-head">
+      <h2 class="statement" id="dlg-hc-title" data-i18n="hist.compare.title">Compare measurements</h2>
+      <div class="dlg-head-actions">
+        <button type="button" class="btn" data-close data-i18n="dialog.close">Close</button>
+      </div>
+    </div>
+    <div class="dlg-body hc-body">
+      <div class="hc-selects">
+        <label class="sched-field">
+          <span class="note" data-i18n="hist.compare.a">Measurement A</span>
+          <select class="field" id="hc-select-a" name="hc-select-a" autocomplete="off" data-i18n-attr="aria-label:hist.compare.a"></select>
+        </label>
+        <label class="sched-field">
+          <span class="note" data-i18n="hist.compare.b">Measurement B</span>
+          <select class="field" id="hc-select-b" name="hc-select-b" autocomplete="off" data-i18n-attr="aria-label:hist.compare.b"></select>
+        </label>
+      </div>
+      <div class="compare-table-wrap">
+        <table class="compare-table">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="hist.compare.metric">Metric</th>
+              <th scope="col" class="num" data-i18n="hist.compare.a">A</th>
+              <th scope="col" class="num" data-i18n="hist.compare.b">B</th>
+              <th scope="col" class="num" data-i18n="hist.compare.delta">Delta</th>
+            </tr>
+          </thead>
+          <tbody id="hc-table-body"></tbody>
+        </table>
+      </div>
+      <svg class="hc-svg" id="hc-svg" viewBox="0 0 1000 120" preserveAspectRatio="none" role="img" data-i18n-attr="aria-label:hist.compare.title"></svg>
+      <p class="note" id="hc-note"></p>
+    </div>
+  </dialog>
+
+  <!-- Shareable result card -->
+  <dialog class="dlg" id="dlg-share" aria-labelledby="dlg-share-title">
+    <div class="dlg-head">
+      <h2 class="statement" id="dlg-share-title" data-i18n="share.title">Share result card</h2>
+      <div class="dlg-head-actions">
+        <button type="button" class="btn" data-close data-i18n="dialog.close">Close</button>
+      </div>
+    </div>
+    <div class="dlg-body share-body">
+      <div class="switch-row">
+        <button type="button" class="switch" id="share-hide-privacy" role="switch" aria-checked="true">
+          <span class="switch-knob" aria-hidden="true"></span>
+        </button>
+        <label class="switch-label" for="share-hide-privacy" data-i18n="share.hide_privacy">Hide IP, ISP and host</label>
+      </div>
+      <div class="share-preview">
+        <img class="share-img" id="share-img" alt="">
+      </div>
+      <p class="note" id="share-note"></p>
+    </div>
+    <div class="dlg-foot">
+      <a class="btn" id="share-dl-svg" download="naspeed-card.svg" data-i18n="share.dl_svg">Download SVG</a>
+      <button type="button" class="btn btn-ink" id="share-dl-png" data-i18n="share.dl_png">Download PNG</button>
+    </div>
   </dialog>
 
   <!-- Provider notice (M-Lab publishes results as open data) -->

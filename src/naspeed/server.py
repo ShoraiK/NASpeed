@@ -12,6 +12,7 @@ import threading
 from . import APP_NAME, __version__, httpd, log
 from .api import App
 from .engine.runner import TestRunner
+from .engine.scheduler import Scheduler
 from .providers import build_registry
 from .store import Store
 
@@ -36,7 +37,8 @@ def serve(cfg):
     store = Store(cfg.data_dir)
     registry = build_registry()
     runner = TestRunner(cfg, store, registry)
-    app = App(cfg, store, runner, registry)
+    scheduler = Scheduler(cfg, store, runner, registry)
+    app = App(cfg, store, runner, registry, scheduler=scheduler)
 
     servers = []
     if cfg.socket_path:
@@ -57,6 +59,7 @@ def serve(cfg):
         logger.error("no listener could be started; exiting")
         return 1
 
+    scheduler.start()
     stop = threading.Event()
 
     def on_signal(signum, _frame):
@@ -80,6 +83,7 @@ def serve(cfg):
     except KeyboardInterrupt:
         pass
 
+    scheduler.stop()
     runner.shutdown()
     for server in servers:
         server.shutdown()

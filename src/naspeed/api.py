@@ -7,15 +7,19 @@ API (all under ``/api``; the web UI calls it through the TOS proxy as
 
     GET  /api/info                 application, providers and settings
     GET  /api/state                live state of the current/last test
+    GET  /api/network              detected NIC interfaces and source IP binding
+    GET  /api/schedule             scheduled test status and monthly byte usage
     GET  /api/servers?provider=&q= candidate servers, best latency first
     POST /api/servers?provider=    {accept_lookup: true} for a disclosed M-Lab lookup
     POST /api/test/start           {provider, server, options, accept_notice, hide_notice}
+    POST /api/compare/start        {providers, options, accept_notice, hide_notice}
     POST /api/test/stop            {id} optional id guards against stopping a later test
     GET  /api/history?limit=&summary=1&ids=   optional projection and detail selection
     POST /api/history/delete       {id}
     POST /api/history/clear        {revision} optional history revision
     GET  /api/settings
     POST /api/settings             partial settings object
+    POST /api/webhook/test         send a test webhook notification
     GET  /health                   no authentication, for health checks
 """
 
@@ -28,13 +32,42 @@ import time
 import urllib.parse
 
 from . import APP_ID, APP_NAME, BETA, __version__, auth, log
-from .engine import netutil
+from .engine import netinfo, netutil, scheduler as scheduler_mod, sla
 from .engine.runner import TestError
-from .httpd import Response
+from .httpd import MAX_BODY, Request, Response
 from .providers import Context, ProviderError
-from .store import CONNECTION_CHOICES, DURATIONS, HISTORY_HARD_LIMIT, IP_VERSIONS, StorageError
+from .store import (
+    CONNECTION_CHOICES,
+    DURATIONS,
+    HISTORY_HARD_LIMIT,
+    IP_VERSIONS,
+    MAX_CUSTOM_SERVERS,
+    MAX_NOTE_LEN,
+    SCHEDULE_INTERVALS,
+    TEST_MODES,
+    StorageError,
+    validate_custom_server,
+)
 
 logger = log.get("api")
+
+LAN_DEFAULT_BYTES = 4 * 1024 * 1024
+LAN_MIN_BYTES = 64 * 1024
+LAN_MAX_BYTES = 16 * 1024 * 1024
+IMPORT_MAX_BODY = 4 * 1024 * 1024
+_LAN_BLOCK_SIZE = 1024 * 1024
+
+_lan_block_lock = threading.Lock()
+_lan_chunk = None
+
+
+def _lan_block():
+    global _lan_chunk
+    if _lan_chunk is None:
+        with _lan_block_lock:
+            if _lan_chunk is None:
+                _lan_chunk = os.urandom(_LAN_BLOCK_SIZE)
+    return _lan_chunk
 
 # The platform proxy may or may not strip its prefix before forwarding.
 PREFIXES = ("/v2/proxy/" + APP_ID, "/" + APP_ID)
@@ -140,25 +173,66 @@ class StaticFiles:
 
 
 class App:
-    def __init__(self, cfg, store, runner, registry):
+    def __init__(self, cfg, store, runner, registry, scheduler=None):
         self.cfg = cfg
         self.store = store
         self.runner = runner
         self.registry = registry
+        self.scheduler = scheduler
+        self._lan_slots = threading.BoundedSemaphore(8)
         self.static = StaticFiles(cfg)
         self._routes = {
             ("GET", "/info"): self._info,
             ("GET", "/state"): self._state,
+            ("GET", "/network"): self._network,
+            ("GET", "/schedule"): self._schedule,
             ("GET", "/servers"): self._servers,
             ("POST", "/servers"): self._servers,
             ("POST", "/test/start"): self._start,
+            ("POST", "/compare/start"): self._compare_start,
             ("POST", "/test/stop"): self._stop,
             ("GET", "/history"): self._history,
             ("POST", "/history/delete"): self._history_delete,
             ("POST", "/history/clear"): self._history_clear,
+            ("POST", "/history/note"): self._history_note,
+            ("POST", "/history/import"): self._history_import,
+            ("GET", "/lan/ping"): self._lan_ping,
+            ("GET", "/lan/down"): self._lan_down,
+            ("POST", "/lan/up"): self._lan_up,
             ("GET", "/settings"): self._settings_get,
             ("POST", "/settings"): self._settings_set,
+            ("POST", "/webhook/test"): self._webhook_test,
         }
+
+    def body_policy(self, method, path):
+        """Return ``(max_body_bytes, discard_body)`` for ``method`` and ``path``."""
+        if method == "POST":
+            route = strip_prefix(path)
+            if route == "/api/lan/up":
+                return LAN_MAX_BYTES, True
+            if route == "/api/history/import":
+                return IMPORT_MAX_BODY, False
+        return MAX_BODY, False
+
+    def check_pre_body(self, method, path, headers, transport, client_ip):
+        """Authenticate oversized requests before reading the request body."""
+        if strip_prefix(path).startswith("/api"):
+            req = Request(method, path, {}, headers, b"", transport, client_ip)
+            return auth.check_api(req, self.cfg)
+        return None
+
+    def acquire_request_slot(self, method, path, headers, transport, client_ip):
+        """Enforce ``_lan_slots`` around the full lifecycle of heavy LAN transfers."""
+        route = strip_prefix(path)
+        if (method, route) not in (("GET", "/api/lan/down"), ("POST", "/api/lan/up")):
+            return None, None
+        req = Request(method, path, {}, headers, b"", transport, client_ip)
+        denied = auth.check_api(req, self.cfg)
+        if denied is not None:
+            return self._finish(req, denied), None
+        if not self._lan_slots.acquire(blocking=False):
+            return self._finish(req, Response.error(503, "busy")), None
+        return None, self._lan_slots.release
 
     # ---- dispatch ---------------------------------------------------------
     def handle(self, request):
@@ -240,6 +314,11 @@ class App:
             return "dev"
         return "platform" if request.transport == "unix" else "port"
 
+    def _schedule_status(self):
+        if self.scheduler is not None:
+            return self.scheduler.status()
+        return scheduler_mod.build_status(self.store, self.registry)
+
     # ---- handlers ---------------------------------------------------------
     def _info(self, request):
         return Response.json({
@@ -254,8 +333,13 @@ class App:
                 "durations": DURATIONS,
                 "connections": list(CONNECTION_CHOICES),
                 "ip_versions": list(IP_VERSIONS),
+                "test_modes": list(TEST_MODES),
+                "schedule_intervals": list(SCHEDULE_INTERVALS),
+                "webhook_triggers": list(sla.WEBHOOK_TRIGGERS),
+                "webhook_formats": list(sla.WEBHOOK_FORMATS),
                 "history_max": HISTORY_HARD_LIMIT,
             },
+            "schedule": self._schedule_status(),
             "history_count": self.store.history_count(),
             "running": self.runner.running(),
         })
@@ -263,12 +347,22 @@ class App:
     def _state(self, request):
         return Response.json({"running": self.runner.running(), "test": self.runner.snapshot()})
 
+    def _network(self, request):
+        settings = self.store.get_settings()
+        return Response.json({
+            "interfaces": netinfo.list_interfaces(),
+            "source_ip": settings.get("source_ip", ""),
+        })
+
+    def _schedule(self, request):
+        return Response.json(self._schedule_status())
+
     def _servers(self, request):
         provider = self._provider(request.query.get("provider"))
         if provider.notice and not (request.method == "POST" and request.json().get("accept_lookup") is True):
             raise ApiError(412, "notice_required", extra={"notice": provider.notice})
         settings = self.store.get_settings()
-        ctx = Context(self.cfg, settings.get("ip_version", "auto"))
+        ctx = Context(self.cfg, settings.get("ip_version", "auto"), settings=settings)
         query = request.query.get("q", "") if provider.searchable else ""
         try:
             servers = provider.list_servers(ctx, query)
@@ -280,22 +374,29 @@ class App:
             "servers": servers,
         })
 
+    def _ensure_notices(self, providers, body, settings):
+        accepted = body.get("accept_notice") is True
+        hide = body.get("hide_notice") is True
+        accepted_map = settings.get("accepted_notices") or {}
+        notice_patch = {}
+        now = int(time.time())
+        for provider in providers:
+            if not provider.notice:
+                continue
+            if not accepted_map.get(provider.notice):
+                if not accepted:
+                    raise ApiError(412, "notice_required", extra={"notice": provider.notice})
+                notice_patch.setdefault("accepted_notices", {})[provider.notice] = now
+            if accepted and hide:
+                notice_patch.setdefault("hidden_notices", {})[provider.notice] = True
+        if notice_patch:
+            self.store.update_settings(notice_patch)
+
     def _start(self, request):
         body = request.json()
         provider = self._provider(body.get("provider"))
         settings = self.store.get_settings()
-        accepted = body.get("accept_notice") is True
-        notice_patch = {}
-        if provider.notice and not settings.get("accepted_notices", {}).get(provider.notice):
-            if accepted:
-                notice_patch["accepted_notices"] = {provider.notice: int(time.time())}
-            else:
-                raise ApiError(412, "notice_required", extra={"notice": provider.notice})
-        if provider.notice and accepted and body.get("hide_notice") is True:
-            # "Don't show this again", ticked in the notice the user has just accepted.
-            notice_patch["hidden_notices"] = {provider.notice: True}
-        if notice_patch:
-            self.store.update_settings(notice_patch)
+        self._ensure_notices([provider], body, settings)
         options = body.get("options") if isinstance(body.get("options"), dict) else None
         try:
             state = self.runner.start(provider.id, str(body.get("server") or ""), options, watched=True)
@@ -308,6 +409,29 @@ class App:
             except StorageError:
                 payload["settings_error"] = "storage_error"
         return Response.json(payload)
+
+    def _compare_start(self, request):
+        body = request.json()
+        raw_ids = body.get("providers")
+        if not isinstance(raw_ids, list):
+            raise ApiError(400, "bad_request", "providers must be a list")
+        providers = []
+        seen = set()
+        for raw_id in raw_ids:
+            provider = self._provider(raw_id)
+            if provider.id not in seen:
+                seen.add(provider.id)
+                providers.append(provider)
+        if not 2 <= len(providers) <= 4:
+            raise ApiError(400, "bad_request", "select 2 to 4 unique providers")
+        settings = self.store.get_settings()
+        self._ensure_notices(providers, body, settings)
+        options = body.get("options") if isinstance(body.get("options"), dict) else None
+        try:
+            state = self.runner.start_compare([p.id for p in providers], options, watched=True)
+        except TestError as exc:
+            raise ApiError(409 if exc.code == "busy" else 400, exc.code, exc.detail)
+        return Response.json({"running": True, "test": state})
 
     def _stop(self, request):
         body = request.json()
@@ -351,6 +475,61 @@ class App:
             raise ApiError(409, "history_changed")
         return Response.json({"ok": True})
 
+    def _history_note(self, request):
+        body = request.json()
+        result_id = body.get("id")
+        if not isinstance(result_id, str) or not result_id:
+            raise ApiError(400, "bad_request", "id is required")
+        note = body.get("note", "")
+        if not isinstance(note, str):
+            raise ApiError(400, "bad_request", "note must be a string")
+        updated = self.store.update_note(result_id, note)
+        if updated is None:
+            raise ApiError(404, "not_found")
+        return Response.json({"ok": True, "item": updated, "revision": self.store.revision()})
+
+    def _history_import(self, request):
+        body = request.json()
+        items = body.get("items")
+        if not isinstance(items, list):
+            raise ApiError(400, "bad_request", "items must be a list")
+        if len(items) > HISTORY_HARD_LIMIT:
+            raise ApiError(400, "bad_request", "too many history entries")
+        mode = body.get("mode", "merge")
+        if mode not in ("merge", "replace"):
+            raise ApiError(400, "bad_request", "mode must be merge or replace")
+        return Response.json(self.store.import_history(items, mode=mode))
+
+    def _lan_ping(self, request):
+        return Response.json({"ok": True, "ts": time.time()})
+
+    def _lan_down(self, request):
+        if "size" in request.query and request.query["size"] != "":
+            try:
+                size = int(request.query["size"])
+            except ValueError:
+                raise ApiError(400, "bad_request", "invalid size")
+            if size < LAN_MIN_BYTES or size > LAN_MAX_BYTES:
+                raise ApiError(400, "bad_request", "size out of range")
+        else:
+            size = LAN_DEFAULT_BYTES
+        block = _lan_block()
+        chunks = []
+        remaining = size
+        while remaining > 0:
+            part = min(_LAN_BLOCK_SIZE, remaining)
+            chunks.append(block if part == _LAN_BLOCK_SIZE else block[:part])
+            remaining -= part
+        return Response(
+            200,
+            chunks,
+            "application/octet-stream",
+            {"Cache-Control": "no-store", "Content-Encoding": "identity"},
+        )
+
+    def _lan_up(self, request):
+        return Response.json({"ok": True, "bytes": request.received_bytes})
+
     def _settings_get(self, request):
         return Response.json(self.store.get_settings())
 
@@ -362,4 +541,54 @@ class App:
             # Only notices that exist, so made-up keys never reach settings.json.
             known = {provider.notice for provider in self.registry.values() if provider.notice}
             patch["hidden_notices"] = {key: value for key, value in hidden.items() if key in known}
-        return Response.json(self.store.update_settings(patch, tuple(self.registry)))
+        if "source_ip" in patch:
+            _norm, _fam, err = netinfo.validate_source_ip(patch.get("source_ip"))
+            if err:
+                raise ApiError(400, "invalid_source_ip", err)
+        if "webhook_url" in patch:
+            raw_url = patch.get("webhook_url")
+            if not isinstance(raw_url, str):
+                raise ApiError(400, "invalid_webhook_url", "webhook URL must be a string")
+            _cleaned_url, err = sla.validate_webhook_url(raw_url)
+            if err:
+                raise ApiError(400, "invalid_webhook_url", err)
+        if "custom_librespeed_servers" in patch:
+            raw_custom = patch.get("custom_librespeed_servers")
+            if not isinstance(raw_custom, list) or len(raw_custom) > MAX_CUSTOM_SERVERS:
+                raise ApiError(400, "bad_request", "up to %d custom servers allowed" % MAX_CUSTOM_SERVERS)
+            for item in raw_custom:
+                _cleaned, err = validate_custom_server(item)
+                if err:
+                    raise ApiError(400, "invalid_custom_server", err)
+        current = self.store.get_settings()
+        if patch.get("schedule_enabled") is True or (
+            current.get("schedule_enabled") and "schedule_provider" in patch
+        ):
+            eff_pid = str(
+                patch.get("schedule_provider", current.get("schedule_provider", ""))
+                or patch.get("default_provider", current.get("default_provider", ""))
+            )
+            eff_prov = self.registry.get(eff_pid) or next(iter(self.registry.values()), None)
+            if eff_prov is not None and eff_prov.notice:
+                accepted = current.get("accepted_notices") or {}
+                if not accepted.get(eff_prov.notice):
+                    raise ApiError(412, "notice_required", extra={"notice": eff_prov.notice})
+        updated = self.store.update_settings(patch, tuple(self.registry))
+        if self.scheduler is not None:
+            self.scheduler.notify_settings_changed()
+        return Response.json(updated)
+
+    def _webhook_test(self, request):
+        body = request.json()
+        settings = self.store.get_settings()
+        raw_url = body.get("webhook_url") if "webhook_url" in body else settings.get("webhook_url", "")
+        if not isinstance(raw_url, str):
+            raise ApiError(400, "invalid_webhook_url", "webhook URL must be a string")
+        cleaned, err = sla.validate_webhook_url(raw_url)
+        if err or not cleaned:
+            raise ApiError(400, "invalid_webhook_url", err or "webhook URL is required")
+        fmt = body.get("webhook_format")
+        if fmt not in sla.WEBHOOK_FORMATS:
+            fmt = settings.get("webhook_format", "generic")
+        payload, headers = sla.format_payload({}, fmt, event="test")
+        return Response.json(sla.send_webhook(cleaned, payload, headers))

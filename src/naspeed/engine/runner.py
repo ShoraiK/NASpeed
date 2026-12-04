@@ -27,8 +27,8 @@ from collections import deque
 
 from .. import __version__, log
 from ..providers.base import Context, ProviderError
-from ..store import CONNECTION_CHOICES, DURATIONS, IP_VERSIONS, StorageError, new_id
-from . import cpu, latency, netutil
+from ..store import CONNECTION_CHOICES, DURATIONS, IP_VERSIONS, TEST_MODES, StorageError, new_id
+from . import cpu, latency, netinfo, netutil, sla, tcpinfo
 from .pool import TransferPool
 
 logger = log.get("runner")
@@ -45,6 +45,7 @@ LIVE_WINDOW = 1.0
 SERIES_INTERVAL = 0.1
 NO_DATA_TIMEOUT = 8.0
 PING_SAMPLES = 12
+STABILITY_PING_SAMPLES = {"quick": 20, "standard": 40, "long": 75}
 RESULT_SERIES_POINTS = 48
 # A step that adds connections counts as "still growing" when the speed rose by
 # at least this share of what the new connections would add if each carried as
@@ -55,6 +56,11 @@ TLS_WORKER_RSS_BYTES = 16 * 1024 * 1024
 
 # Share of the overall progress bar taken by each phase.
 PHASE_SPAN = (("init", 0.05), ("ping", 0.07), ("download", 0.44), ("upload", 0.44))
+PHASE_SPANS = {
+    "full": PHASE_SPAN,
+    "download": (("init", 0.06), ("ping", 0.10), ("download", 0.84)),
+    "ping": (("init", 0.10), ("ping", 0.90)),
+}
 
 
 class TestError(Exception):
@@ -166,6 +172,12 @@ def _resample(series, points):
     return out
 
 
+def _describe_provider(provider):
+    if hasattr(provider, "describe"):
+        return provider.describe()
+    return {"id": provider.id, "name": getattr(provider, "name", provider.id)}
+
+
 class TestRunner:
     def __init__(self, cfg, store, registry):
         self.cfg = cfg
@@ -177,23 +189,42 @@ class TestRunner:
         self._stop = threading.Event()
         self._pool = None
         self._polled = 0.0
+        self._t0 = 0.0
+        self._prog_mode = "full"
+        self._prog_base = 0.0
+        self._prog_scale = 1.0
 
     # ---- public API -------------------------------------------------------
-    def running(self):
+    def _is_running_locked(self):
         thread = self._thread
         return thread is not None and thread.is_alive()
 
-    def start(self, provider_id, server_id="", options=None, watched=False):
+    def running(self):
         with self._lock:
-            if self.running():
+            return self._is_running_locked()
+
+    def _begin_thread(self, target, args, state, watched):
+        self._stop = threading.Event()
+        self._state = state
+        self._t0 = time.perf_counter()
+        self._polled = time.monotonic()
+        self._thread = threading.Thread(target=target, args=args, name="test", daemon=True)
+        self._thread.start()
+        if watched:
+            threading.Thread(target=self._watch, args=(self._stop, self._thread),
+                             name="test-watch", daemon=True).start()
+
+    def start(self, provider_id, server_id="", options=None, watched=False, trigger="manual"):
+        with self._lock:
+            if self._is_running_locked():
                 raise TestError("busy")
             provider = self.registry.get(str(provider_id))
             if provider is None:
                 raise TestError("unknown_provider", provider_id)
             opts = self._options(options)
-            self._stop = threading.Event()
-            self._state = {
+            state = {
                 "id": new_id(),
+                "trigger": str(trigger or "manual"),
                 "status": "running",
                 "phase": "init",
                 "progress": 0.0,
@@ -206,19 +237,69 @@ class TestRunner:
                 "ping": None,
                 "download": None,
                 "upload": None,
+                "bufferbloat": None,
+                "nic": None,
+                "sla": None,
                 "error": None,
                 "result": None,
                 "saved": False,
+                "compare": None,
             }
-            self._t0 = time.perf_counter()
-            self._polled = time.monotonic()
-            self._thread = threading.Thread(
-                target=self._run, args=(provider, str(server_id or ""), opts), name="test", daemon=True
-            )
-            self._thread.start()
-            if watched:
-                threading.Thread(target=self._watch, args=(self._stop, self._thread),
-                                 name="test-watch", daemon=True).start()
+            self._begin_thread(self._run, (provider, str(server_id or ""), opts), state, watched)
+        return self.snapshot()
+
+    def start_compare(self, provider_ids, options=None, watched=False):
+        providers = []
+        seen = set()
+        for raw_id in (provider_ids or ()):
+            pid = str(raw_id)
+            if pid in seen:
+                continue
+            provider = self.registry.get(pid)
+            if provider is None:
+                raise TestError("unknown_provider", pid)
+            seen.add(pid)
+            providers.append(provider)
+        if not 2 <= len(providers) <= 4:
+            raise TestError("bad_request", "compare requires 2 to 4 unique providers")
+        with self._lock:
+            if self._is_running_locked():
+                raise TestError("busy")
+            opts = self._options(options)
+            cmp_id = new_id()
+            compare_meta = {
+                "id": cmp_id,
+                "providers": [p.describe() for p in providers],
+                "index": 0,
+                "total": len(providers),
+                "done": False,
+                "results": [],
+                "errors": {},
+            }
+            state = {
+                "id": cmp_id,
+                "trigger": "compare",
+                "status": "running",
+                "phase": "init",
+                "progress": 0.0,
+                "provider": providers[0].describe(),
+                "server": None,
+                "client": None,
+                "options": opts,
+                "started_at": int(time.time()),
+                "elapsed": 0.0,
+                "ping": None,
+                "download": None,
+                "upload": None,
+                "bufferbloat": None,
+                "nic": None,
+                "sla": None,
+                "error": None,
+                "result": None,
+                "saved": False,
+                "compare": compare_meta,
+            }
+            self._begin_thread(self._run_compare, (providers, opts), state, watched)
         return self.snapshot()
 
     def stop(self, test_id=None):
@@ -236,11 +317,14 @@ class TestRunner:
                 stop.set()
 
     def shutdown(self, timeout=4.0):
-        self._stop.set()
-        thread = self._thread
+        with self._lock:
+            self._stop.set()
+            thread = self._thread
+            pool = self._pool
         if thread is not None:
             thread.join(timeout)
-        pool = self._pool
+        with self._lock:
+            pool = self._pool or pool
         if pool is not None:
             pool.stop(0.5)
 
@@ -249,26 +333,49 @@ class TestRunner:
         with self._lock:
             if self._state is None:
                 return None
+            t0 = self._t0
             state = dict(self._state)
+            if state.get("compare") is not None:
+                cmp_src = state["compare"]
+                state["compare"] = {
+                    **cmp_src,
+                    "providers": list(cmp_src["providers"]),
+                    "results": list(cmp_src["results"]),
+                    "errors": dict(cmp_src["errors"]),
+                }
         if state["status"] == "running":
-            state["elapsed"] = round(time.perf_counter() - self._t0, 1)
+            state["elapsed"] = round(time.perf_counter() - t0, 1)
         return state
 
     # ---- internals --------------------------------------------------------
     def _options(self, overrides):
         settings = self.store.get_settings()
+        mode = settings.get("test_mode", "full")
         opts = {
+            "mode": mode if mode in TEST_MODES else "full",
             "duration": settings.get("duration", "standard"),
             "connections": str(settings.get("connections", "auto")),
             "ip_version": str(settings.get("ip_version", "auto")),
         }
         overrides = overrides or {}
+        if overrides.get("mode") in TEST_MODES:
+            opts["mode"] = overrides["mode"]
         if overrides.get("duration") in DURATIONS:
             opts["duration"] = overrides["duration"]
         if str(overrides.get("connections", "")) in CONNECTION_CHOICES:
             opts["connections"] = str(overrides["connections"])
         if str(overrides.get("ip_version", "")) in IP_VERSIONS:
             opts["ip_version"] = str(overrides["ip_version"])
+        raw_src = overrides.get("source_ip") if "source_ip" in overrides else settings.get("source_ip", "")
+        src_ip, _fam, err = netinfo.validate_source_ip(raw_src)
+        if err:
+            raise TestError("invalid_source_ip", err)
+        if src_ip:
+            try:
+                netutil.effective_ip_version(opts["ip_version"], src_ip)
+            except netutil.NetError as exc:
+                raise TestError(exc.code, exc.detail)
+            opts["source_ip"] = src_ip
         return opts
 
     def _set(self, **values):
@@ -276,23 +383,62 @@ class TestRunner:
             self._state.update(values)
 
     def _progress(self, phase, fraction):
-        base = 0.0
-        for name, span in PHASE_SPAN:
+        prog_mode = getattr(self, "_prog_mode", "full")
+        prog_base = getattr(self, "_prog_base", 0.0)
+        prog_scale = getattr(self, "_prog_scale", 1.0)
+        spans = PHASE_SPANS.get(prog_mode, PHASE_SPAN)
+        inner = 0.0
+        found = False
+        for name, span in spans:
             if name == phase:
-                return round(base + span * max(0.0, min(1.0, fraction)), 4)
-            base += span
-        return 1.0
+                inner += span * max(0.0, min(1.0, fraction))
+                found = True
+                break
+            inner += span
+        if not found:
+            inner = 1.0
+        return round(prog_base + prog_scale * inner, 4)
 
     def _check(self):
         if self._stop.is_set():
             raise _Cancelled()
 
-    def _run(self, provider, server_id, opts):
-        started = time.time()
+    def _save_result(self, result):
         try:
-            logger.info("test started: provider=%s server=%s options=%s",
-                        provider.id, server_id or "auto", opts)
-            ctx = Context(self.cfg, opts["ip_version"], self._stop)
+            return self.store.add_result(result, if_enabled=True) is not None, None
+        except StorageError:
+            return False, "storage_error"
+
+    def _measure_once(self, provider, server_id, opts, result_id, settings, trigger="manual"):
+        started = time.time()
+        item_t0 = time.perf_counter()
+        mode = opts.get("mode", "full")
+        src_ip = opts.get("source_ip", "")
+        iface = netinfo.find_interface(src_ip)
+        nic_start = netinfo.snapshot_counters(iface["name"]) if iface else None
+        self._prog_mode = mode
+        self._set(
+            provider=_describe_provider(provider),
+            server=None,
+            client=None,
+            phase="init",
+            progress=self._progress("init", 0.0),
+            ping=None,
+            download=None,
+            upload=None,
+            bufferbloat=None,
+            nic=None,
+            sla=None,
+            ip_family=None,
+        )
+        try:
+            logger.info("test started: provider=%s server=%s trigger=%s options=%s",
+                        provider.id, server_id or "auto", trigger, opts)
+            if src_ip:
+                ctx = Context(self.cfg, opts.get("ip_version", "auto"), self._stop,
+                              settings=settings, source_ip=src_ip)
+            else:
+                ctx = Context(self.cfg, opts.get("ip_version", "auto"), self._stop, settings=settings)
             session = provider.open(ctx, server_id)
             self._check()
             family = 6 if session.endpoint.family == socket.AF_INET6 else 4
@@ -300,68 +446,201 @@ class TestRunner:
             self._set(server=dict(session.server), client=dict(client) if client else None,
                       phase="ping", progress=self._progress("ping", 0.0), ip_family=family)
 
-            ping = self._ping(session)
-            download = self._transfer("download", session, opts, client)
-            upload = self._transfer("upload", session, opts, client)
-
+            ping = self._ping(session, opts)
+            download = (
+                self._transfer("download", session, opts, client)
+                if mode in ("full", "download") else None
+            )
+            upload = self._transfer("upload", session, opts, client) if mode == "full" else None
+            down_loaded = download.get("latency") if download else None
+            up_loaded = upload.get("latency") if upload else None
+            bloat = latency.bufferbloat_grade(ping.get("latency"), down_loaded, up_loaded)
+            nic_end = netinfo.snapshot_counters(iface["name"]) if iface else None
+            nic = netinfo.summarize_test(
+                iface, nic_start, nic_end,
+                download.get("mbps") if download else None,
+                upload.get("mbps") if upload else None,
+                source_ip=src_ip,
+            )
             result = {
-                "id": self._state["id"],
+                "id": result_id,
                 "ts": int(started),
                 "app_version": __version__,
+                "trigger": trigger,
                 "provider": provider.id,
                 "provider_name": provider.name,
                 "server": dict(session.server),
                 "client": dict(client),
+                "mode": mode,
                 "ping": ping,
                 "download": download,
                 "upload": upload,
-                "duration": round(time.perf_counter() - self._t0, 1),
+                "bufferbloat": bloat,
+                "duration": round(time.perf_counter() - item_t0, 1),
                 "options": dict(opts),
                 "ip_family": family,
             }
-            saved = False
-            save_error = None
+            if nic is not None:
+                result["nic"] = nic
+            sla_res = sla.evaluate(result, settings)
+            if sla_res is not None:
+                result["sla"] = sla_res
+            return result, client, bloat
+        finally:
+            with self._lock:
+                pool = self._pool
+                self._pool = None
+            if pool is not None:
+                pool.stop(0.5)
+
+    def _dispatch_error_webhook(self, trigger, provider, err_obj, settings):
+        if trigger != "scheduled":
+            return
+        if not settings:
             try:
-                saved = self.store.add_result(result, if_enabled=True) is not None
+                settings = self.store.get_settings()
             except StorageError:
-                save_error = "storage_error"
-            self._set(status="done", phase="done", progress=1.0, result=result, saved=saved,
-                      save_error=save_error, client=dict(client) if client else None, elapsed=result["duration"])
+                settings = {}
+        sla.dispatch_async({
+            "ts": int(time.time()),
+            "trigger": trigger,
+            "provider": provider.id,
+            "provider_name": getattr(provider, "name", provider.id),
+            "error": err_obj,
+        }, settings, event="error")
+
+    def _run(self, provider, server_id, opts):
+        self._prog_mode = opts.get("mode", "full")
+        self._prog_base = 0.0
+        self._prog_scale = 1.0
+        with self._lock:
+            test_id = (self._state or {}).get("id")
+            trigger = (self._state or {}).get("trigger", "manual")
+        settings = {}
+        try:
+            settings = self.store.get_settings()
+            result, client, bloat = self._measure_once(
+                provider, server_id, opts, test_id, settings, trigger=trigger
+            )
+            saved, save_error = self._save_result(result)
+            self._set(
+                status="done", phase="done", progress=1.0, result=result, saved=saved,
+                save_error=save_error, client=dict(client) if client else None,
+                bufferbloat=bloat, nic=result.get("nic"), sla=result.get("sla"),
+                elapsed=result["duration"],
+            )
+            sla.dispatch_async(result, settings, event="result")
+            down = result["download"]
+            up = result["upload"]
             logger.info("test finished: provider=%s down=%.1f Mbps up=%.1f Mbps ping=%s ms",
-                        provider.id, download["mbps"] if download else 0.0,
-                        upload["mbps"] if upload else 0.0, ping.get("latency"))
+                        provider.id, down["mbps"] if down else 0.0,
+                        up["mbps"] if up else 0.0, result["ping"].get("latency"))
         except _Cancelled:
             logger.info("test cancelled")
             self._set(status="cancelled", phase="done", elapsed=round(time.perf_counter() - self._t0, 1))
         except (TestError, ProviderError, netutil.NetError) as exc:
             logger.warning("test failed: %s", exc)
+            err_obj = {"code": exc.code, "detail": exc.detail[:300]}
             self._set(status="error", phase="done", elapsed=round(time.perf_counter() - self._t0, 1),
-                      error={"code": exc.code, "detail": exc.detail[:300]})
+                      error=err_obj)
+            self._dispatch_error_webhook(trigger, provider, err_obj, settings)
         except Exception as exc:  # never let the thread die silently
             logger.exception("test crashed")
+            err_obj = {"code": "internal_error", "detail": str(exc)[:300]}
             self._set(status="error", phase="done", elapsed=round(time.perf_counter() - self._t0, 1),
-                      error={"code": "internal_error", "detail": str(exc)[:300]})
-        finally:
-            pool = self._pool
-            if pool is not None:
-                pool.stop(0.5)
-                self._pool = None
+                      error=err_obj)
+            self._dispatch_error_webhook(trigger, provider, err_obj, settings)
 
-    def _ping(self, session):
+    def _run_compare(self, providers, opts):
+        self._prog_mode = opts["mode"]
+        total = len(providers)
+        results = []
+        errors = {}
+        any_saved = False
+        save_error = None
+        try:
+            settings = self.store.get_settings()
+            for index, provider in enumerate(providers):
+                self._check()
+                self._prog_base = index / float(total)
+                self._prog_scale = 1.0 / float(total)
+                with self._lock:
+                    self._state["compare"]["index"] = index
+                try:
+                    result, _client, _bloat = self._measure_once(
+                        provider, "", opts, new_id(), settings, trigger="compare"
+                    )
+                    saved, item_save_err = self._save_result(result)
+                    any_saved = any_saved or saved
+                    if item_save_err:
+                        save_error = item_save_err
+                    results.append(result)
+                    sla.dispatch_async(result, settings, event="result")
+                    with self._lock:
+                        self._state["compare"]["results"] = list(results)
+                except _Cancelled:
+                    raise
+                except (TestError, ProviderError, netutil.NetError) as exc:
+                    logger.warning("compare failed for %s: %s", provider.id, exc)
+                    errors[provider.id] = {"code": exc.code, "detail": exc.detail[:300]}
+                    with self._lock:
+                        self._state["compare"]["errors"] = dict(errors)
+                except Exception as exc:
+                    logger.exception("compare crashed for %s", provider.id)
+                    errors[provider.id] = {"code": "internal_error", "detail": str(exc)[:300]}
+                    with self._lock:
+                        self._state["compare"]["errors"] = dict(errors)
+            with self._lock:
+                self._state["compare"]["done"] = True
+            elapsed = round(time.perf_counter() - self._t0, 1)
+            if results:
+                last = results[-1]
+                self._set(
+                    status="done", phase="done", progress=1.0, result=last,
+                    saved=any_saved, save_error=save_error,
+                    client=dict(last.get("client") or {}) or None,
+                    bufferbloat=last.get("bufferbloat"),
+                    nic=last.get("nic"),
+                    sla=last.get("sla"),
+                    elapsed=elapsed,
+                )
+            else:
+                first_err = next(iter(errors.values()), {"code": "provider_unavailable", "detail": ""})
+                self._set(status="error", phase="done", elapsed=elapsed, error=first_err)
+        except _Cancelled:
+            logger.info("comparison cancelled")
+            with self._lock:
+                self._state["compare"]["done"] = True
+            self._set(status="cancelled", phase="done", elapsed=round(time.perf_counter() - self._t0, 1))
+        except Exception as exc:  # never leave state stuck in "running"
+            logger.exception("comparison crashed")
+            with self._lock:
+                self._state["compare"]["done"] = True
+            err_obj = {"code": "internal_error", "detail": str(exc)[:300]}
+            self._set(status="error", phase="done", elapsed=round(time.perf_counter() - self._t0, 1),
+                      error=err_obj)
+
+    def _ping(self, session, opts=None):
+        opts = opts or {}
         summary = {}
+        is_stability = opts.get("mode") == "ping"
+        count = STABILITY_PING_SAMPLES.get(opts.get("duration", "standard"), 40) if is_stability else PING_SAMPLES
+        interval = 0.15 if is_stability else 0.05
 
         def on_sample(values, attempts):
             data = latency.summarize(values, attempts)
             data["values"] = [round(v, 2) for v in values]
             summary.clear()
             summary.update(data)
-            self._set(ping=dict(data), progress=self._progress("ping", attempts / float(PING_SAMPLES)))
+            self._set(ping=dict(data), progress=self._progress("ping", attempts / float(count)))
 
-        values, _attempts = latency.measure(session.endpoint, PING_SAMPLES, 0.05, 2.0, self._stop, on_sample)
+        values, attempts = latency.measure(session.endpoint, count, interval, 2.0, self._stop, on_sample)
         self._check()
         if not values:
             raise TestError("server_unreachable", session.endpoint.host)
-        result = {key: summary.get(key) for key in ("latency", "low", "high", "jitter", "count", "loss")}
+        if not summary:
+            summary = latency.summarize(values, attempts)
+        result = {key: summary.get(key) for key in ("latency", "p95", "low", "high", "jitter", "count", "loss")}
         # Kept so the web UI can redraw the samples of a saved result.
         result["values"] = [round(v, 2) for v in values]
         return result
@@ -420,6 +699,7 @@ class TestRunner:
         snap = None
         peak = 0.0
         cpu_start = None
+        tcp_start = None
         scaler = StreamScaler(cap)
         t0 = time.perf_counter()
         settle_until = WARMUP_MIN
@@ -453,6 +733,7 @@ class TestRunner:
 
             if window_start is None and snap.bytes > 0 and (t >= settle_until or t >= WARMUP_MAX):
                 window_start = end
+                tcp_start = snap.tcp
                 probe.begin_window()
                 cpu_start = cpu.sample()
 
@@ -480,11 +761,15 @@ class TestRunner:
                 raise TestError("no_data", snap.last_error)
             if t >= WARMUP_MAX + window + 3.0:
                 break
-        return end, snap, mark, window_start, peak, series, cpu_start, cpu.sample()
+        return end, snap, mark, window_start, peak, series, cpu_start, cpu.sample(), tcp_start, snap.tcp if snap else None
 
     def _finalize_transfer(self, direction, session, pool, loaded, end, snap, mark,
-                           window_start, peak, series, cpu_start, cpu_end):
-        rejection = pool.snapshot().info.get("upload_rejection")
+                           window_start, peak, series, cpu_start, cpu_end, tcp_start, loop_tcp_end):
+        final_snap = pool.snapshot()
+        final_info = dict(snap.info) if snap and snap.info else {}
+        if final_snap.info:
+            final_info.update(final_snap.info)
+        rejection = final_info.get("upload_rejection")
         if rejection:
             raise TestError("transfer_failed", rejection)
         if snap is None or end[1] <= 0:
@@ -507,6 +792,7 @@ class TestRunner:
         if transferred <= 0:
             raise TestError("no_data", snap.last_error)
         mbps = transferred * 8 / seconds / 1e6
+        tcp_summary = tcpinfo.window_summary(tcp_start, final_snap.tcp or loop_tcp_end) if measured else None
 
         result = {
             "mbps": round(mbps, 2),
@@ -518,6 +804,7 @@ class TestRunner:
             "peak_mbps": round(max(peak, mbps), 2),
             "streams": pool.streams,
             "latency": loaded.get("latency"),
+            "latency_p95": loaded.get("p95"),
             "jitter": loaded.get("jitter"),
             "errors": snap.errors,
             # The series covers the whole transfer ("elapsed" seconds); its first
@@ -529,8 +816,23 @@ class TestRunner:
             # than the line, may have set the speed.
             "cpu": cpu.summarize(cpu_start, cpu_end) if measured else None,
         }
-        if snap.info.get("min_rtt_ms") is not None:
-            result["server_min_rtt_ms"] = snap.info["min_rtt_ms"]
+        if tcp_summary is not None:
+            result["tcp"] = tcp_summary
+        elapsed_us = final_info.get("server_elapsed_us")
+        server_bytes_key = "server_bytes_received" if direction == "upload" else "server_bytes_acked"
+        server_bytes = final_info.get(server_bytes_key)
+        if (
+            isinstance(elapsed_us, (int, float))
+            and elapsed_us > 0
+            and isinstance(server_bytes, (int, float))
+            and server_bytes > 0
+        ):
+            result["server_mbps"] = round(server_bytes * 8.0 / elapsed_us, 2)
+            result["server_bytes"] = int(server_bytes)
+        if final_info.get("server_bytes_retrans") is not None:
+            result["server_retrans_bytes"] = int(final_info["server_bytes_retrans"])
+        if final_info.get("min_rtt_ms") is not None:
+            result["server_min_rtt_ms"] = final_info["min_rtt_ms"]
         with self._lock:
             prev = self._state[direction]
             self._state[direction] = {
@@ -543,10 +845,13 @@ class TestRunner:
                 "measuring": False,
                 "done": True,
                 "latency": result["latency"],
+                "latency_p95": result["latency_p95"],
                 "peak_mbps": result["peak_mbps"],
                 "elapsed": result["elapsed"],
                 "window_start": result["warmup"],
                 "cpu": result["cpu"],
+                "tcp": result.get("tcp"),
+                "server_mbps": result.get("server_mbps"),
             }
             self._state["progress"] = self._progress(direction, 1.0)
         return result
@@ -562,7 +867,8 @@ class TestRunner:
         self._set(phase=direction, progress=self._progress(direction, 0.0), **{direction: live_state})
 
         pool = TransferPool(self.cfg, session.spec(direction))
-        self._pool = pool
+        with self._lock:
+            self._pool = pool
         probe = latency.LoadedProbe(session.endpoint)
         try:
             pool.add_streams(initial)
@@ -570,7 +876,9 @@ class TestRunner:
             outcome = self._run_transfer_loop(direction, pool, probe, window, fixed, cap, client)
         finally:
             pool.stop()
-            self._pool = None
+            with self._lock:
+                if self._pool is pool:
+                    self._pool = None
             loaded = probe.finish()
 
         return self._finalize_transfer(direction, session, pool, loaded, *outcome)

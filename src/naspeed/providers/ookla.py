@@ -42,9 +42,12 @@ class Ookla(Provider):
         super().__init__()
         self._known = OrderedDict()
 
-    def _client(self):
+    def _client(self, source_ip=""):
         def load():
-            status, _headers, body = netutil.http_fetch(CONFIG_URL)
+            status, _headers, body = (
+                netutil.http_fetch(CONFIG_URL, source_ip=source_ip)
+                if source_ip else netutil.http_fetch(CONFIG_URL)
+            )
             if status != 200:
                 return {}
             try:
@@ -63,7 +66,8 @@ class Ookla(Provider):
             }
 
         try:
-            return dict(self._cached("client", load, 600))
+            key = ("client", source_ip) if source_ip else "client"
+            return dict(self._cached(key, load, 600))
         except netutil.NetError:
             return {}
 
@@ -79,15 +83,16 @@ class Ookla(Provider):
 
     def _catalogue(self, ctx, query=""):
         query = (query or "").strip()[:60]
+        src = getattr(ctx, "source_ip", "")
 
         def load():
             url = SERVERS_URL % SERVER_LIMIT
             if query:
                 url += "&search=" + urllib.parse.quote(query)
-            data = netutil.fetch_json(url)
+            data = netutil.fetch_json(url, source_ip=src) if src else netutil.fetch_json(url)
             if not isinstance(data, list):
                 raise ProviderError("bad_response", "server list")
-            client = self._client()
+            client = self._client(src)
             servers = []
             targets = {}
             for item in data:
@@ -106,10 +111,13 @@ class Ookla(Provider):
                         client.get("lat"), client.get("lon"), item.get("lat"), item.get("lon")),
                 })
                 targets[server_id] = ("http", host, port)
+            if src:
+                return rank_servers(servers, targets, ctx.ip_version, source_ip=src)
             return rank_servers(servers, targets, ctx.ip_version)
 
+        key = ("servers", query, ctx.ip_version, src) if src else ("servers", query, ctx.ip_version)
         try:
-            return self._cached(("servers", query, ctx.ip_version), load)
+            return self._cached(key, load)
         except netutil.NetError as exc:
             raise ProviderError("provider_unavailable", exc.detail)
 
@@ -132,6 +140,7 @@ class Ookla(Provider):
         return status == 200 and body.lower().startswith(b"hello")
 
     def open(self, ctx, server_id=""):
+        src = getattr(ctx, "source_ip", "")
         servers, endpoints = self._catalogue(ctx)
         if server_id and server_id not in {s["id"] for s in servers}:
             # A server picked from an earlier search: probe just that one.
@@ -140,22 +149,27 @@ class Ookla(Provider):
             if known is None:
                 raise ProviderError("server_not_found", server_id)
             host, port = self._split_host(known["host"])
-            servers, endpoints = rank_servers([dict(known)], {known["id"]: ("http", host, port)}, ctx.ip_version)
+            if src:
+                servers, endpoints = rank_servers([dict(known)], {known["id"]: ("http", host, port)}, ctx.ip_version, source_ip=src)
+            else:
+                servers, endpoints = rank_servers([dict(known)], {known["id"]: ("http", host, port)}, ctx.ip_version)
         server = pick_server(servers, server_id)
         endpoint = endpoints.get(server["id"])
         if endpoint is None or server.get("latency_ms") is None:
             raise ProviderError("server_unreachable", server.get("host", ""))
-        endpoint = ensure_family(endpoint, ctx.ip_version)
+        endpoint = ensure_family(endpoint, ctx.ip_version, src) if src else ensure_family(endpoint, ctx.ip_version)
 
         # Plain HTTP costs far less CPU than TLS, which matters at multi-gigabit
         # speeds. Fall back to HTTPS when something on the path blocks it.
         if not self._hello(endpoint):
-            secure = netutil.Endpoint("https", endpoint.host, endpoint.port, endpoint.ip, endpoint.family)
+            secure = netutil.Endpoint(
+                "https", endpoint.host, endpoint.port, endpoint.ip, endpoint.family, getattr(endpoint, "source_ip", "")
+            )
             if not self._hello(secure):
                 raise ProviderError("server_unreachable", server.get("host", ""))
             endpoint = secure
 
-        client = self._client()
+        client = self._client(src)
         public_client = {k: client.get(k, "") for k in ("ip", "isp", "country")}
         return HttpSession(
             dict(server), endpoint, public_client,

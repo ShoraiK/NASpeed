@@ -30,10 +30,12 @@ class ProviderError(Exception):
 class Context:
     """Per-request settings handed to provider calls."""
 
-    def __init__(self, cfg=None, ip_version="auto", stop=None):
+    def __init__(self, cfg=None, ip_version="auto", stop=None, settings=None, source_ip=""):
         self.cfg = cfg
         self.ip_version = str(ip_version)
         self.stop = stop
+        self.settings = settings if isinstance(settings, dict) else {}
+        self.source_ip = str(source_ip or self.settings.get("source_ip") or "")
 
 
 class Session:
@@ -165,14 +167,17 @@ class Provider:
         return value
 
 
-def rank_servers(servers, targets, ip_version="auto"):
+def rank_servers(servers, targets, ip_version="auto", source_ip=""):
     """Probe every server and sort by latency.
 
     ``targets`` maps server id -> ``(scheme, host, port)``. Each server dict
     gets a ``latency_ms`` value (None when unreachable). Returns
     ``(sorted_servers, endpoints_by_id)``.
     """
-    probes = latency.probe_many(targets, ip_version)
+    probes = (
+        latency.probe_many(targets, ip_version, source_ip=source_ip)
+        if source_ip else latency.probe_many(targets, ip_version)
+    )
     endpoints = {}
     for server in servers:
         endpoint, best = probes.get(server["id"], (None, None))
@@ -183,15 +188,20 @@ def rank_servers(servers, targets, ip_version="auto"):
     return servers, endpoints
 
 
-def ensure_family(endpoint, ip_version):
-    """Re-pin ``endpoint`` when it was resolved for another IP version."""
+def ensure_family(endpoint, ip_version, source_ip=""):
+    """Re-pin ``endpoint`` when it was resolved for another IP version or source IP."""
     from ..engine import netutil
 
-    wanted = netutil.family_for(ip_version)
-    if not wanted or endpoint.family == wanted:
+    src = str(source_ip or "")
+    wanted = netutil.family_for(netutil.effective_ip_version(ip_version, src) if src else ip_version)
+    cur_src = getattr(endpoint, "source_ip", "")
+    if (not wanted or endpoint.family == wanted) and cur_src == src:
         return endpoint
     try:
-        return netutil.pin_endpoint(endpoint.scheme, endpoint.host, endpoint.port, ip_version)
+        return (
+            netutil.pin_endpoint(endpoint.scheme, endpoint.host, endpoint.port, ip_version, source_ip=src)
+            if src else netutil.pin_endpoint(endpoint.scheme, endpoint.host, endpoint.port, ip_version)
+        )
     except netutil.NetError as exc:
         raise ProviderError("server_unreachable", exc.detail)
 

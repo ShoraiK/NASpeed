@@ -12,6 +12,7 @@ A worker reads one JSON line (the spec) on stdin and reports on stdout:
 
     P <bytes> <active> <errors>     progress (cumulative byte count)
     I <json>                        provider-specific measurements (ndt7)
+    T <json>                        Linux TCP_INFO snapshot
     E <text>                        last error message
     D                               all streams have ended
 
@@ -33,7 +34,7 @@ import sys
 import threading
 import time
 
-from . import netutil
+from . import netutil, tcpinfo
 
 RECV_BUFFER = 1 << 20
 RECV_SAMPLE_SECONDS = 0.125
@@ -69,6 +70,8 @@ class Counters:
         self.last_error = ""
         self.info = {}
         self.info_seq = 0
+        self._tcp_lock = threading.Lock()
+        self._closed_tcp = None
 
     def total(self):
         return sum(self.bytes)
@@ -77,17 +80,58 @@ class Counters:
         return sum(self.active)
 
     def fail(self, exc):
-        self.errors += 1
         text = "%s: %s" % (type(exc).__name__, exc)
-        self.last_error = " ".join(text.split())[:240]
+        msg = " ".join(text.split())[:240]
+        with self._tcp_lock:
+            self.errors += 1
+            self.last_error = msg
 
     def set_info(self, **values):
-        self.info.update(values)
-        self.info_seq += 1
+        with self._tcp_lock:
+            self.info.update(values)
+            self.info_seq += 1
+
+    def info_snapshot(self):
+        with self._tcp_lock:
+            return self.info_seq, dict(self.info)
+
+    def error_snapshot(self):
+        with self._tcp_lock:
+            return self.errors, self.last_error
+
+    def set_socket(self, idx, sock):
+        with self._tcp_lock:
+            self.socks[idx] = sock
+
+    def retire_socket(self, idx):
+        with self._tcp_lock:
+            sock = self.socks[idx]
+            self.socks[idx] = None
+        if sock is not None:
+            snap = tcpinfo.read_socket(sock)
+            if snap is not None:
+                with self._tcp_lock:
+                    self._closed_tcp = tcpinfo.merge([self._closed_tcp, snap])
+        return sock
+
+    def tcp_snapshot(self):
+        if not tcpinfo.SUPPORTED:
+            return None
+        with self._tcp_lock:
+            closed = self._closed_tcp
+            active_socks = [s for s in self.socks if s is not None]
+        snaps = [closed] if closed is not None else []
+        for sock in active_socks:
+            snap = tcpinfo.read_socket(sock)
+            if snap is not None:
+                snaps.append(snap)
+        return tcpinfo.merge(snaps)
 
     def close_sockets(self):
         """Unblock streams stuck in a send/recv by shutting their sockets."""
-        for sock in list(self.socks):
+        with self._tcp_lock:
+            socks = list(self.socks)
+        for sock in socks:
             if sock is None:
                 continue
             try:
@@ -182,7 +226,7 @@ def _http_download(spec, endpoint, idx, ctr, stop):
                 conn = netutil.PinnedHTTPConnection(endpoint, timeout, verify)
             if conn.sock is None:
                 conn.connect()
-            ctr.socks[idx] = conn.sock
+            ctr.set_socket(idx, conn.sock)
             conn.request("GET", _fill(spec["path"], size), headers=headers)
             size = full_size
             resp = conn.getresponse()
@@ -205,6 +249,7 @@ def _http_download(spec, endpoint, idx, ctr, stop):
             failures = 0
         except (OSError, http.client.HTTPException, TransferError) as exc:
             ctr.active[idx] = 0
+            ctr.retire_socket(idx)
             _close(conn)
             conn = None
             if stop.is_set():
@@ -214,6 +259,7 @@ def _http_download(spec, endpoint, idx, ctr, stop):
             if failures >= MAX_STREAM_FAILURES or getattr(exc, "fatal", False):
                 break
             stop.wait(0.15 * failures)
+    ctr.retire_socket(idx)
     _close(conn)
 
 
@@ -262,7 +308,7 @@ def _http_upload(spec, endpoint, idx, ctr, stop):
             if conn.sock is None:
                 conn.connect()
                 _tune_upload_socket(conn.sock)
-            ctr.socks[idx] = conn.sock
+            ctr.set_socket(idx, conn.sock)
             headers = _headers(spec, {"Content-Length": str(size)})
             headers.setdefault("Content-Type", "application/octet-stream")
             complete = False
@@ -283,6 +329,7 @@ def _http_upload(spec, endpoint, idx, ctr, stop):
             probing = False
         except (OSError, http.client.HTTPException, TransferError) as exc:
             ctr.active[idx] = 0
+            ctr.retire_socket(idx)
             _close(conn)
             conn = None
             if stop.is_set():
@@ -292,6 +339,7 @@ def _http_upload(spec, endpoint, idx, ctr, stop):
             if failures >= MAX_STREAM_FAILURES or getattr(exc, "fatal", False):
                 break
             stop.wait(0.15 * failures)
+    ctr.retire_socket(idx)
     _close(conn)
 
 
@@ -377,6 +425,14 @@ class _WsReader:
         pending = getattr(self.sock, "pending", None)
         if pending is not None and pending():
             return True
+        fd = self.sock.fileno()
+        if fd < 0:
+            return False
+        poll_fn = getattr(select, "poll", None)
+        if poll_fn is not None:
+            poller = poll_fn()
+            poller.register(fd, select.POLLIN)
+            return bool(poller.poll(0))
         return bool(select.select([self.sock], [], [], 0)[0])
 
 
@@ -447,7 +503,7 @@ def _ws_control(reader, sock, key, ctr, opcode, length):
 def _ndt7_download(spec, endpoint, idx, ctr, stop):
     timeout = float(spec.get("timeout", 15))
     sock, rest = _ws_connect(endpoint, spec["path"], timeout, bool(spec.get("verify", True)))
-    ctr.socks[idx] = sock
+    ctr.set_socket(idx, sock)
     reader = _WsReader(sock, rest)
     view = memoryview(bytearray(RECV_BUFFER))
     counts = ctr.bytes
@@ -479,6 +535,7 @@ def _ndt7_download(spec, endpoint, idx, ctr, stop):
         pass
     finally:
         ctr.active[idx] = 0
+        ctr.retire_socket(idx)
         try:
             sock.close()
         except OSError:
@@ -489,7 +546,7 @@ def _ndt7_upload(spec, endpoint, idx, ctr, stop):
     timeout = float(spec.get("timeout", 15))
     sock, rest = _ws_connect(endpoint, spec["path"], timeout, bool(spec.get("verify", True)))
     _tune_upload_socket(sock)
-    ctr.socks[idx] = sock
+    ctr.set_socket(idx, sock)
     reader = _WsReader(sock, rest)
     counts = ctr.bytes
     key = os.urandom(4)
@@ -537,6 +594,7 @@ def _ndt7_upload(spec, endpoint, idx, ctr, stop):
         pass
     finally:
         ctr.active[idx] = 0
+        ctr.retire_socket(idx)
         try:
             sock.close()
         except OSError:
@@ -608,20 +666,32 @@ def worker_main():
     last = None
     last_info = 0
     last_error = ""
+    last_tcp = None
+    next_tcp_check = time.monotonic()
     try:
         while True:
             alive = any(thread.is_alive() for thread in threads)
-            snapshot = (ctr.total(), ctr.active_count(), ctr.errors)
+            errors_count, err_msg = ctr.error_snapshot()
+            snapshot = (ctr.total(), ctr.active_count(), errors_count)
             lines = []
             if snapshot != last:
                 last = snapshot
                 lines.append(b"P %d %d %d\n" % snapshot)
-            if ctr.info_seq != last_info:
-                last_info = ctr.info_seq
-                lines.append(b"I " + json.dumps(ctr.info).encode("utf-8") + b"\n")
-            if ctr.last_error != last_error:
-                last_error = ctr.last_error
+            info_seq, info_snap = ctr.info_snapshot()
+            if info_seq != last_info:
+                last_info = info_seq
+                lines.append(b"I " + json.dumps(info_snap).encode("utf-8") + b"\n")
+            if err_msg != last_error:
+                last_error = err_msg
                 lines.append(b"E " + last_error.encode("utf-8", "replace") + b"\n")
+            if tcpinfo.SUPPORTED:
+                now = time.monotonic()
+                if now >= next_tcp_check:
+                    next_tcp_check = now + 0.2
+                    tcp = ctr.tcp_snapshot()
+                    if tcp is not None and tcp != last_tcp:
+                        last_tcp = tcp
+                        lines.append(b"T " + json.dumps(tcp).encode("utf-8") + b"\n")
             if lines:
                 out.write(b"".join(lines))
                 out.flush()
@@ -635,9 +705,15 @@ def worker_main():
     for thread in threads:
         thread.join(0.5)
     try:
-        if ctr.info_seq != last_info:
-            out.write(b"I " + json.dumps(ctr.info).encode("utf-8") + b"\n")
-        out.write(b"P %d 0 %d\nD\n" % (ctr.total(), ctr.errors))
+        info_seq, info_snap = ctr.info_snapshot()
+        if info_seq != last_info:
+            out.write(b"I " + json.dumps(info_snap).encode("utf-8") + b"\n")
+        if tcpinfo.SUPPORTED:
+            tcp = ctr.tcp_snapshot()
+            if tcp is not None and tcp != last_tcp:
+                out.write(b"T " + json.dumps(tcp).encode("utf-8") + b"\n")
+        errors_count, _ = ctr.error_snapshot()
+        out.write(b"P %d 0 %d\nD\n" % (ctr.total(), errors_count))
         out.flush()
     except OSError:
         pass

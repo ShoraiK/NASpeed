@@ -33,15 +33,19 @@
       markSeg
     } = deps;
 
-    // Results are immutable. Share detail requests between thumbnails and open rows.
+    // Results are immutable except user notes; cache details and track note values.
     const detailCache = new Map();
+    const cachedNotes = new Map();
     let listShowsTraces = false;
     let listSwap = 0;
     let thumbnailObserver = null;
     let medianCache = { items: null, values: null };
-    let downloadResetTimer = 0;
+    let histCompareToken = 0;
 
     function disconnectObserver() {
+      window.clearTimeout(listSwap);
+      listSwap = 0;
+      delete $("h-list").dataset.leaving;
       if (thumbnailObserver) {
         thumbnailObserver.disconnect();
         thumbnailObserver = null;
@@ -54,10 +58,12 @@
 
     function filteredHistory() {
       const items = (state.history && state.history.items) || [];
-      if (!state.historyFilter) {
-        return items;
-      }
-      return items.filter((result) => result.provider === state.historyFilter);
+      return format.filterHistory(items, {
+        range: state.historyRange || "all",
+        trigger: state.historyTrigger || "all",
+        provider: state.historyFilter || "",
+        server: state.historyServer || ""
+      });
     }
 
     function historyMedians(items) {
@@ -84,10 +90,13 @@
             if (!items.has(id)) {
               throw deps.historyChangedError();
             }
-            return items.get(id);
+            const item = items.get(id);
+            cachedNotes.set(id, item.note || "");
+            return item;
           }).catch((error) => {
             if (detailCache.get(id) === entry) {
               detailCache.delete(id);
+              cachedNotes.delete(id);
             }
             throw error;
           });
@@ -101,7 +110,14 @@
       const unavailable = !state.history || state.historyLoading || !!state.historyError;
       $("h-clear").disabled = unavailable;
       $("h-export").disabled = unavailable || state.exporting;
+      $("h-export-json").disabled = unavailable || state.exporting;
+      $("h-import-json").disabled = !state.history || state.historyLoading || !!state.importing;
+      $("h-compare-open").disabled = unavailable || !state.history || state.history.items.length < 2;
       $("h-filter").disabled = state.exporting;
+      $("h-range-filter").disabled = state.exporting;
+      $("h-trigger-filter").disabled = state.exporting;
+      $("h-server-filter").disabled = state.exporting;
+      $("h-trend-mode").disabled = unavailable;
       let message = state.historyError || state.historyNotice;
       if (!message && state.historyLoading && !state.history) {
         message = t("hist.loading");
@@ -127,24 +143,43 @@
           state.history = data;
           state.historyCount = data.count || 0;
           const ids = new Set(data.items.map((item) => item.id));
+          const freshNotes = new Map(data.items.map((item) => [item.id, item.note || ""]));
+          const prevNotes = new Map(
+            previous && Array.isArray(previous.items)
+              ? previous.items.map((item) => [item.id, item.note || ""])
+              : []
+          );
           detailCache.forEach((_, id) => {
-            if (!ids.has(id)) {
+            const noteChanged =
+              (cachedNotes.has(id) && cachedNotes.get(id) !== freshNotes.get(id)) ||
+              (prevNotes.has(id) && prevNotes.get(id) !== freshNotes.get(id));
+            if (!ids.has(id) || noteChanged) {
               detailCache.delete(id);
+              cachedNotes.delete(id);
             }
           });
-          if (state.pinned && !ids.has(state.pinned.id)) {
-            state.pinned = null;
+          if (state.pinned) {
+            if (!ids.has(state.pinned.id)) {
+              state.pinned = null;
+            } else {
+              state.pinned.note = freshNotes.get(state.pinned.id);
+            }
           }
-          if (state.lastResult && !ids.has(state.lastResult.id)) {
-            state.lastResult = null;
-            if (data.items.length && !state.running) {
-              deps.loadLast();
+          if (state.lastResult) {
+            if (!ids.has(state.lastResult.id)) {
+              state.lastResult = null;
+              if (data.items.length && !state.running) {
+                deps.loadLast();
+              }
+            } else {
+              state.lastResult.note = freshNotes.get(state.lastResult.id);
             }
           }
           historyFeedback();
           if (!previous || !data.revision || previous.revision !== data.revision || previous.limit !== data.limit ||
               previous.enabled !== data.enabled || deps.getHistoryLanguage() !== deps.getLang()) {
             resetDownload();
+            resetJsonDownload();
             if (state.view === "history") {
               deps.renderHistory();
             } else {
@@ -223,6 +258,42 @@
       deps.renderHistory("fresh");
     }
 
+    function setFilters(patch) {
+      const p = patch || {};
+      let changed = false;
+      if (p.provider !== undefined && p.provider !== state.historyFilter) {
+        state.historyFilter = p.provider || "";
+        changed = true;
+      }
+      if (p.range !== undefined && p.range !== state.historyRange) {
+        state.historyRange = p.range || "all";
+        changed = true;
+      }
+      if (p.trigger !== undefined && p.trigger !== state.historyTrigger) {
+        state.historyTrigger = p.trigger || "all";
+        changed = true;
+      }
+      if (p.server !== undefined && p.server !== state.historyServer) {
+        state.historyServer = p.server || "";
+        changed = true;
+      }
+      if (!changed) {
+        return;
+      }
+      resetDownload();
+      state.historyPage = 1;
+      deps.renderHistory("fresh");
+    }
+
+    function setTrendMode(mode) {
+      const next = mode === "day" ? "day" : "hour";
+      if (state.historyTrendMode === next) {
+        return;
+      }
+      state.historyTrendMode = next;
+      renderHistory();
+    }
+
     function renderProviderTable(items) {
       const groups = {};
       const order = [];
@@ -264,12 +335,17 @@
       if (!direction) {
         return "—";
       }
-      return format.joined([
+      const tcp = direction.tcp || {};
+      const facts = [
         fmtSpeedUnit(direction.mbps),
         t("fact.peak", { v: fmtSpeed(direction.peak_mbps) }),
         direction.streams ? tn("fact.streams", direction.streams) : "",
-        format.isNumber(direction.latency) ? t("fact.loaded", { v: fmtMs(direction.latency) }) : ""
-      ].concat(cpuFacts(direction.cpu)));
+        format.isNumber(direction.latency) ? t("fact.loaded", { v: fmtMs(direction.latency) }) : "",
+        format.isNumber(direction.latency_p95) ? t("fact.p95", { v: fmtMs(direction.latency_p95) }) : "",
+        tcp.retrans > 0 ? tn("fact.retrans", tcp.retrans) : "",
+        format.isNumber(direction.server_mbps) ? t("fact.serverMbps", { v: fmtSpeedUnit(direction.server_mbps) }) : ""
+      ];
+      return format.joined(facts.concat(cpuFacts(direction.cpu)));
     }
 
     /* A delete that did not go through: say so in the history feedback banner. */
@@ -287,21 +363,131 @@
       const ping = result.ping || {};
       const bytes = ((result.download && result.download.bytes) || 0) + ((result.upload && result.upload.bytes) || 0);
       const panel = el("dl", "pairs bar-panel");
-      setPairs(panel, [
+      const rows = [
         [t("hist.col.server"), format.joined([serverLine(result.server), result.server && result.server.host]) || "—"],
         [t("route.isp"), client.isp || "—"],
         [result.ip_family ? t("route.ip") + " (IPv" + result.ip_family + ")" : t("route.ip"), client.ip || "—"],
-        [t("hist.col.ping"), format.joined([fmtMs(ping.latency) + " ms", t("fact.jitter", { v: fmtMs(ping.jitter) })])],
+        [t("hist.col.ping"), format.joined([
+          fmtMs(ping.latency) + " ms",
+          format.isNumber(ping.p95) ? t("fact.p95", { v: fmtMs(ping.p95) }) : "",
+          t("fact.jitter", { v: fmtMs(ping.jitter) })
+        ])],
         [t("hist.col.down"), directionFacts(result.download)],
         [t("hist.col.up"), directionFacts(result.upload)],
         [t("route.data"), bytes ? fmtBytes(bytes) : "—"],
         [t("route.time"), fmtSeconds(result.duration)]
-      ]);
+      ];
+      if (result.bufferbloat && result.bufferbloat.grade) {
+        rows.push([
+          t("compare.col.bloat"),
+          {
+            node: deps.bloatBadge(result.bufferbloat, true),
+            sig: result.bufferbloat.grade + ":" + result.bufferbloat.delta_ms
+          }
+        ]);
+      }
+      if (result.trigger === "scheduled") {
+        rows.push([t("hist.col.trigger"), t("hist.trigger.scheduled")]);
+      }
+      if (result.nic && result.nic.name) {
+        const nicParts = [format.nicLabel(result.nic)];
+        if (Array.isArray(result.nic.warnings) && result.nic.warnings.length) {
+          result.nic.warnings.forEach((w) => {
+            nicParts.push(t("status.nic." + w));
+          });
+        }
+        rows.push([t("route.nic"), format.joined(nicParts)]);
+      }
+      if (result.sla && result.sla.status) {
+        const slaText = result.sla.status === "below"
+          ? t("hist.sla.below", { breaches: (result.sla.breaches || []).join(", ") })
+          : t("hist.sla.ok");
+        rows.push([t("hist.col.sla"), slaText]);
+      }
+      setPairs(panel, rows);
+      const noteRow = el("div", "note-row");
+      const noteInput = el("input", "field note-input");
+      noteInput.type = "text";
+      noteInput.maxLength = 140;
+      noteInput.value = result.note || "";
+      noteInput.placeholder = t("hist.note.placeholder");
+      noteInput.setAttribute("aria-label", t("hist.col.note"));
+      const noteSave = el("button", "btn", t("hist.note.save"));
+      noteSave.type = "button";
+      const noteStatus = el("span", "note");
+      noteStatus.setAttribute("role", "status");
+      noteStatus.setAttribute("aria-live", "polite");
+      noteSave.addEventListener("click", () => {
+        const clean = noteInput.value.trim();
+        noteSave.disabled = true;
+        noteStatus.textContent = "";
+        deps.api("POST", "/history/note", { id: result.id, note: clean }).then((res) => {
+          const saved = res && res.item ? (res.item.note || "") : clean;
+          result.note = saved;
+          noteInput.value = saved;
+          detailCache.set(result.id, Promise.resolve(result));
+          cachedNotes.set(result.id, saved);
+          if (state.history) {
+            if (res && res.revision) {
+              state.history.revision = res.revision;
+            }
+            if (Array.isArray(state.history.items)) {
+              const match = state.history.items.find((item) => item.id === result.id);
+              if (match) {
+                match.note = saved;
+              }
+            }
+          }
+          if (state.pinned && state.pinned.id === result.id) {
+            state.pinned.note = saved;
+          }
+          if (state.lastResult && state.lastResult.id === result.id) {
+            state.lastResult.note = saved;
+          }
+          const provCell = bar.querySelector("summary .bar-prov");
+          if (provCell) {
+            const existing = provCell.querySelector(".badge-note");
+            if (existing) {
+              existing.remove();
+            }
+            if (saved) {
+              const badge = el("span", "badge badge-note", saved);
+              badge.title = saved;
+              provCell.append(badge);
+            }
+          }
+          noteStatus.textContent = t("hist.note.saved");
+        }, (error) => {
+          noteStatus.textContent = errorText(error);
+        }).finally(() => {
+          noteSave.disabled = false;
+        });
+      });
+      noteInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          noteSave.click();
+        }
+      });
+      noteRow.append(noteInput, noteSave, noteStatus);
+      panel.append(noteRow);
+
       const actions = el("div", "bar-actions");
       const open = el("button", "btn", t("hist.open"));
       open.type = "button";
       open.addEventListener("click", () => {
         pinResult(result);
+      });
+      const share = el("button", "btn", t("share.open"));
+      share.type = "button";
+      share.addEventListener("click", () => {
+        deps.openShare(result);
+      });
+      const cmp = el("button", "btn", t("hist.compare.row"));
+      cmp.type = "button";
+      cmp.hidden = !state.history || state.history.items.length < 2;
+      cmp.addEventListener("click", () => {
+        openHistCompare(result.id);
       });
       const copy = el("button", "btn", t("action.copy"));
       copy.type = "button";
@@ -323,7 +509,7 @@
           }, historyFailed);
         });
       });
-      actions.append(open, copy, remove);
+      actions.append(open, share, cmp, copy, remove);
       panel.append(actions);
       bar.append(panel);
     }
@@ -405,9 +591,25 @@
           downCell.dataset.unit = unit;
           upCell.dataset.unit = unit;
         }
+        const provCell = el(
+          "span",
+          "bar-prov",
+          format.joined([result.provider_name || result.provider, format.serverLabel(result.server)])
+        );
+        if (result.trigger === "scheduled") {
+          provCell.append(el("span", "badge badge-auto", t("hist.badge.auto")));
+        }
+        if (result.sla && result.sla.status === "below") {
+          provCell.append(el("span", "badge badge-warn", t("hist.badge.slaBelow")));
+        }
+        if (result.note) {
+          const noteBadge = el("span", "badge badge-note", result.note);
+          noteBadge.title = result.note;
+          provCell.append(noteBadge);
+        }
         summary.append(
           el("span", "bar-date", fmtDate(result.ts)),
-          el("span", "bar-prov", format.joined([result.provider_name || result.provider, format.serverLabel(result.server)])),
+          provCell,
           thumbnail,
           downCell,
           upCell,
@@ -577,6 +779,8 @@
       if (empty) {
         disconnectObserver();
         $("h-pager").hidden = true;
+        $("h-trends").hidden = true;
+        $("h-compare-open").hidden = true;
         if (!data) {
           return;
         }
@@ -585,14 +789,22 @@
         return;
       }
 
-      // Provider filter, rebuilt from what the history really holds.
+      // Provider and server filters, rebuilt from what the history holds.
       const filter = $("h-filter");
       const names = {};
+      const servers = new Set();
       all.forEach((result) => {
         names[result.provider] = result.provider_name || result.provider;
+        const srvLabel = format.serverLabel(result.server);
+        if (srvLabel) {
+          servers.add(srvLabel);
+        }
       });
       if (state.historyFilter && !names[state.historyFilter]) {
         state.historyFilter = "";
+      }
+      if (state.historyServer && !servers.has(state.historyServer)) {
+        state.historyServer = "";
       }
       filter.textContent = "";
       const first = el("option", "", t("hist.all"));
@@ -604,48 +816,99 @@
         filter.append(option);
       });
       filter.value = state.historyFilter;
-      $("h-filter-clear").hidden = !state.historyFilter;
+
+      const srvFilter = $("h-server-filter");
+      srvFilter.textContent = "";
+      const firstSrv = el("option", "", t("hist.server.all"));
+      firstSrv.value = "";
+      srvFilter.append(firstSrv);
+      Array.from(servers).sort().forEach((name) => {
+        const option = el("option", "", name);
+        option.value = name;
+        srvFilter.append(option);
+      });
+      srvFilter.value = state.historyServer || "";
+      $("h-range-filter").value = state.historyRange || "all";
+      $("h-trigger-filter").value = state.historyTrigger || "all";
+
+      const hasActiveFilter = !!(
+        state.historyFilter ||
+        state.historyServer ||
+        (state.historyRange && state.historyRange !== "all") ||
+        (state.historyTrigger && state.historyTrigger !== "all")
+      );
+      $("h-filter-clear").hidden = !hasActiveFilter;
+      $("h-compare-open").hidden = all.length < 2;
 
       const items = filteredHistory();
       $("h-count").textContent = tn("hist.count", all.length);
       $("h-limit").textContent =
         data.enabled === false ? t("hist.disabled") : t("hist.limit", { max: fmtInt(data.limit) });
       charts.drawSkyline(items);
+
+      const trendBox = $("h-trends");
+      const trendMode = state.historyTrendMode === "day" ? "day" : "hour";
+      $("h-trend-mode").value = trendMode;
+      const buckets = format.computeTrends(items, trendMode);
+      const activeBuckets = buckets.filter((b) => b.count > 0);
+      trendBox.hidden = activeBuckets.length < 1;
+      if (!trendBox.hidden) {
+        const dayLabels = trendMode === "day" ? t("hist.trend.weekdays").split(",") : null;
+        const summaryNote = t(
+          trendMode === "day" ? "hist.trend.note_day" : "hist.trend.note_hour",
+          { n: fmtInt(items.length) }
+        );
+        charts.drawTrends(buckets, trendMode, dayLabels, summaryNote);
+      }
+
       renderHistoryFigures(state.chartItems);
       renderProviderTable(all);
       renderHistoryList(items, motion);
     }
 
-    function resetDownload() {
-      window.clearTimeout(downloadResetTimer);
-      downloadResetTimer = 0;
-      const link = $("h-download");
-      if (link.hasAttribute("href")) {
-        const url = link.href;
-        link.removeAttribute("href");
-        if (URL.revokeObjectURL) {
-          window.setTimeout(() => { URL.revokeObjectURL(url); }, 2000);
+    function createDownloadSlot(exportId, linkId) {
+      let timer = 0;
+      const reset = () => {
+        window.clearTimeout(timer);
+        timer = 0;
+        const link = $(linkId);
+        if (link.hasAttribute("href")) {
+          const url = link.href;
+          link.removeAttribute("href");
+          if (URL.revokeObjectURL) {
+            window.setTimeout(() => { URL.revokeObjectURL(url); }, 2000);
+          }
         }
-      }
-      link.hidden = true;
-      $("h-export").hidden = false;
+        link.hidden = true;
+        $(exportId).hidden = false;
+      };
+      const scheduleReset = () => {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(reset, 2000);
+      };
+      const publish = (blob) => {
+        reset();
+        const url = URL.createObjectURL(blob);
+        const link = $(linkId);
+        link.href = url;
+        // The link also works with a fresh user gesture when a browser blocks the synthetic click.
+        $(exportId).hidden = true;
+        link.hidden = false;
+        link.click();
+      };
+      return { reset, scheduleReset, publish };
     }
 
-    function scheduleDownloadReset() {
-      window.clearTimeout(downloadResetTimer);
-      downloadResetTimer = window.setTimeout(resetDownload, 2000);
-    }
+    const csvSlot = createDownloadSlot("h-export", "h-download");
+    const jsonSlot = createDownloadSlot("h-export-json", "h-download-json");
+    const resetDownload = csvSlot.reset;
+    const scheduleDownloadReset = csvSlot.scheduleReset;
+    const resetJsonDownload = jsonSlot.reset;
+    const scheduleJsonReset = jsonSlot.scheduleReset;
 
     function downloadCsv(items) {
-      resetDownload();
       const csv = format.buildCsv(items);
-      const url = URL.createObjectURL(new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8" }));
-      const link = $("h-download");
-      link.href = url;
-      // The link also works with a fresh user gesture when a browser blocks the synthetic click.
-      $("h-export").hidden = true;
-      link.hidden = false;
-      link.click();
+      csvSlot.publish(new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8" }));
     }
 
     function exportCsv() {
@@ -653,12 +916,21 @@
         return;
       }
       const filter = state.historyFilter;
+      const filters = {
+        range: state.historyRange || "all",
+        trigger: state.historyTrigger || "all",
+        provider: filter || "",
+        server: state.historyServer || ""
+      };
       state.exporting = true;
       state.historyNotice = t("hist.exporting");
       resetDownload();
       historyFeedback();
       deps.api("GET", "/history").then((data) => {
-        const items = data.items.filter((item) => !filter || item.provider === filter);
+        if (state.view !== "history" || state.gate) {
+          return;
+        }
+        const items = format.filterHistory(data.items || [], filters);
         if (!items.length) {
           return loadHistory(t("err.history_changed"));
         }
@@ -670,6 +942,194 @@
         state.exporting = false;
         historyFeedback();
       });
+    }
+
+    function exportJson() {
+      if (!state.history || state.historyLoading || state.historyError || state.exporting) {
+        return;
+      }
+      state.exporting = true;
+      state.historyNotice = t("hist.exporting_json");
+      resetJsonDownload();
+      historyFeedback();
+      deps.api("GET", "/history").then((data) => {
+        if (state.view !== "history" || state.gate) {
+          return;
+        }
+        const payload = {
+          format: "naspeed-history-v1",
+          exported_at: new Date().toISOString(),
+          count: (data.items || []).length,
+          items: data.items || []
+        };
+        jsonSlot.publish(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" }));
+        state.historyNotice = "";
+      }).catch((error) => {
+        state.historyNotice = errorText(error);
+      }).finally(() => {
+        state.exporting = false;
+        historyFeedback();
+      });
+    }
+
+    function importJsonFile(file) {
+      if (!file || state.importing || !state.history || state.historyLoading) {
+        return Promise.resolve();
+      }
+      state.importing = true;
+      historyFeedback();
+      const readText = typeof file.text === "function"
+        ? file.text()
+        : Promise.reject(new Error("unreadable"));
+      return readText.then((raw) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          state.historyNotice = t("hist.import.invalid");
+          return null;
+        }
+        const items = Array.isArray(parsed)
+          ? parsed
+          : (parsed && Array.isArray(parsed.items) ? parsed.items : null);
+        if (!items || !items.length) {
+          state.historyNotice = t("hist.import.invalid");
+          return null;
+        }
+        return deps.confirmDialog(
+          t("hist.import.title"),
+          tn("hist.import.body", items.length),
+          t("hist.import.ok"),
+          false
+        ).then((yes) => {
+          if (!yes) {
+            return null;
+          }
+          state.historyNotice = t("hist.importing");
+          historyFeedback();
+          return deps.api("POST", "/history/import", { items, mode: "merge" }).then(
+            (res) => loadHistory(tn("hist.import.done", (res && res.imported) || 0)),
+            (error) => { historyFailed(error); }
+          );
+        });
+      }, () => {
+        state.historyNotice = t("hist.import.invalid");
+      }).catch((error) => {
+        historyFailed(error);
+      }).finally(() => {
+        state.importing = false;
+        historyFeedback();
+      });
+    }
+
+    function signedDelta(diff, fmtValue, unit) {
+      if (!format.isNumber(diff)) {
+        return "—";
+      }
+      const sign = diff > 0 ? "+" : (diff < 0 ? "-" : "");
+      return sign + fmtValue(Math.abs(diff)) + (unit ? " " + unit : "");
+    }
+
+    function renderHistCompare() {
+      const aId = $("hc-select-a").value;
+      const bId = $("hc-select-b").value;
+      if (!aId || !bId) {
+        return Promise.resolve();
+      }
+      histCompareToken += 1;
+      const token = histCompareToken;
+      const body = $("hc-table-body");
+      body.textContent = "";
+      $("hc-note").textContent = t("hist.loading");
+      return Promise.all(loadDetails([aId, bId])).then(([a, b]) => {
+        if (token !== histCompareToken) {
+          return;
+        }
+        body.textContent = "";
+        const rows = [
+          [t("hist.col.date"), fmtDate(a.ts), fmtDate(b.ts), "—"],
+          [
+            t("hist.col.down"),
+            fmtSpeedUnit(format.speedOf(a, "download")),
+            fmtSpeedUnit(format.speedOf(b, "download")),
+            format.isNumber(format.speedOf(a, "download")) && format.isNumber(format.speedOf(b, "download"))
+              ? signedDelta(format.speedOf(b, "download") - format.speedOf(a, "download"), fmtSpeedUnit, "")
+              : "—"
+          ],
+          [
+            t("hist.col.up"),
+            fmtSpeedUnit(format.speedOf(a, "upload")),
+            fmtSpeedUnit(format.speedOf(b, "upload")),
+            format.isNumber(format.speedOf(a, "upload")) && format.isNumber(format.speedOf(b, "upload"))
+              ? signedDelta(format.speedOf(b, "upload") - format.speedOf(a, "upload"), fmtSpeedUnit, "")
+              : "—"
+          ],
+          [
+            t("hist.col.ping"),
+            fmtMs(format.latencyOf(a)) + " ms",
+            fmtMs(format.latencyOf(b)) + " ms",
+            format.isNumber(format.latencyOf(a)) && format.isNumber(format.latencyOf(b))
+              ? signedDelta(format.latencyOf(b) - format.latencyOf(a), fmtMs, "ms")
+              : "—"
+          ],
+          [
+            t("compare.col.bloat"),
+            a.bufferbloat && a.bufferbloat.grade ? { node: deps.bloatBadge(a.bufferbloat, false) } : "—",
+            b.bufferbloat && b.bufferbloat.grade ? { node: deps.bloatBadge(b.bufferbloat, false) } : "—",
+            a.bufferbloat && b.bufferbloat && format.isNumber(a.bufferbloat.delta_ms) && format.isNumber(b.bufferbloat.delta_ms)
+              ? signedDelta(b.bufferbloat.delta_ms - a.bufferbloat.delta_ms, fmtMs, "ms")
+              : "—"
+          ]
+        ];
+        rows.forEach((cols) => {
+          const tr = el("tr");
+          cols.forEach((col, idx) => {
+            const td = el("td", idx > 0 ? "num" : "");
+            if (col && typeof col === "object" && col.node) {
+              td.append(col.node);
+            } else {
+              td.textContent = col;
+            }
+            tr.append(td);
+          });
+          body.append(tr);
+        });
+        charts.drawCompareOverlay($("hc-svg"), a.download, b.download);
+        $("hc-note").textContent = t("hist.compare.note");
+      }, (error) => {
+        if (token === histCompareToken) {
+          $("hc-note").textContent = errorText(error);
+        }
+      });
+    }
+
+    function openHistCompare(presetId) {
+      const all = (state.history && state.history.items) || [];
+      if (all.length < 2) {
+        return;
+      }
+      const selA = $("hc-select-a");
+      const selB = $("hc-select-b");
+      selA.textContent = "";
+      selB.textContent = "";
+      all.forEach((r) => {
+        const label = format.joined([
+          fmtDate(r.ts),
+          r.provider_name || r.provider,
+          format.serverLabel(r.server)
+        ]);
+        const optA = el("option", "", label);
+        optA.value = r.id;
+        const optB = el("option", "", label);
+        optB.value = r.id;
+        selA.append(optA);
+        selB.append(optB);
+      });
+      selA.value = presetId && all.some((r) => r.id === presetId) ? presetId : all[0].id;
+      const other = all.find((r) => r.id !== selA.value) || all[1];
+      selB.value = other.id;
+      $("dlg-hist-compare").showModal();
+      renderHistCompare();
     }
 
     function clearHistory() {
@@ -698,6 +1158,8 @@
     return {
       filteredHistory,
       setFilter,
+      setFilters,
+      setTrendMode,
       loadDetails,
       loadHistory,
       renderHistory,
@@ -709,7 +1171,13 @@
       pickPageSize,
       resetDownload,
       scheduleDownloadReset,
+      resetJsonDownload,
+      scheduleJsonReset,
       exportCsv,
+      exportJson,
+      importJsonFile,
+      openHistCompare,
+      renderHistCompare,
       clearHistory,
       showsTraces,
       disconnectObserver

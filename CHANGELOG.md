@@ -4,6 +4,35 @@ Notable changes in each NASpeed version, newest first. Every 0.x version is a be
 
 Each section opens with a one-line summary that the package build copies into the App Center release note, so keep that line plain text and no longer than 300 characters. The release workflow adds the whole section to the GitHub release notes, which turn every line break into a visible one, so write each paragraph and bullet on a single line.
 
+## 1.3.0
+
+Adds Monitor view (scheduled tests, SLA alerts, NIC diagnostics), LAN test, TCP_INFO, Bufferbloat, M-Lab server Mbps, custom LibreSpeed, partial modes, comparison, history filters/trends, inline notes, JSON backup, share card, and keyboard shortcuts.
+
+### Monitor view: NAS automation, SLA alerts, LAN test and network diagnostics
+
+- Added a dedicated Monitor tab (`#view-monitor`) grouping background scheduled tests (`engine/scheduler.py`), SLA thresholds & webhook alerts (`engine/sla.py`), and NIC/source-IP diagnostics (`engine/netinfo.py`) in a balanced layout while keeping Settings focused.
+- Scheduled speed tests support configurable intervals, optional pinned server (`schedule_server`), a monthly traffic cap (`schedule_monthly_budget_gb`), and automatic deferral when NAS CPU or network throughput is busy (`GET /api/schedule`).
+- Added contracted SLA minimum speed and latency thresholds with dotted reference lines in History, evaluation per completed test, and opt-in webhook alerts (`generic`, `discord`, `slack`, `ntfy`, `gotify`, `telegram`) including SSRF-hardened delivery, privacy notice, and `POST /api/webhook/test`.
+- Added a direct client-to-NAS local network speed test (`webui/lan.js`, `GET /api/lan/ping`, `GET /api/lan/down`, `POST /api/lan/up`) accessible from both Test and Monitor (`#mon-lan-open`), with parallel 4 MB HTTP streams and pre-body authorization/size guards (`httpd.py`).
+- Added Linux NIC link diagnostics (`GET /api/network`) reporting link speed, duplex, MTU, error deltas, and bottleneck warnings (`nic_100m`, `nic_half_duplex`, `nic_link_cap`, `nic_errors`), plus outbound source IP binding (`source_ip` setting and `--source-ip` CLI flag).
+
+### Engine and providers
+
+- Added Linux kernel `TCP_INFO` telemetry (`retrans`, `segs_out`, `retrans_pct`, `bytes_acked`, `bytes_received`, `rtt_ms`, `min_rtt_ms`) aggregated safely across multi-process workers.
+- Added P95 latency percentiles (`ping.p95` and per-direction `latency_p95`) and automatic Bufferbloat grading (`A+` to `F`) with color-coded score pills across Test, History, Compare, and shareable cards.
+- Recorded server-measured M-Lab NDT7 throughput (`server_mbps`, `server_bytes`, `server_retrans_bytes`) from NDT7 control frames alongside client counters.
+- Added custom self-hosted LibreSpeed server support (`custom_librespeed_servers` in Settings), selectable alongside or independently from the public catalogue.
+- Added partial measurement modes (`full`, `download`, `ping` latency stability) in Settings and the CLI (`--mode`), plus sequential multi-provider comparison (`POST /api/compare/start` and Compare dialog).
+- Hardened concurrency, caching, pinned delivery and lifecycle reliability across engine threads, webhooks, LibreSpeed `source_ip`, storage revisions, HTTP LAN slot guards, and frontend state synchronization.
+
+### History analytics, notes, backup and UX
+
+- Added combined History filters by date range (`24h`, `7d`, `30d`, all), run trigger (`manual`, `scheduled`, all), provider, and server, plus an interactive hourly/weekday median Trends chart (`webui/charts.js`, `webui/format.js`) with scaled Y/X axes, slot tracks, legend, and pointer/touch/keyboard slot readouts.
+- Added side-by-side 2-measurement comparison (`#dlg-hist-compare`) with metric deltas and overlaid download traces.
+- Added inline editable result notes (`POST /api/history/note`, up to 140 characters) with summary badges and a `note` CSV column, plus full JSON history backup export and merge/replace import (`POST /api/history/import`).
+- Added client-side shareable SVG/PNG result cards (`#dlg-share`) with public IP and ISP omitted by default without watermarks and properly aligned action link buttons, plus a structured Bufferbloat grade/delta chip inside the Latency tile.
+- Added automatic initial UI language detection from the browser (`navigator.languages`/`navigator.language` with saved NAS settings priority), keyboard shortcuts (`1`/`2`/`3`/`4` views, `R` start/stop on Test), responsive layout fixes for narrow/compact windows, vertically centered `<select>`/button controls, and pure-CSS accordion/dialog transitions with zero NAS CPU overhead.
+
 ## 1.1.1
 
 Packaging metadata and documentation update for TerraMaster App Center compliance, clarifying non-administrator access, resource requirements, support channels, and package inspectability.

@@ -207,7 +207,7 @@ def _validate_package_sources(root: pathlib.Path = ROOT) -> tuple[str, bool, byt
     if icon != (webui / "favicon.svg").read_bytes():
         raise BuildError("Keep packaging/images/icons/naspeed.svg in sync with webui/favicon.svg.")
     required = (
-        "index.html", "startup.js", "format.js", "api.js", "charts.js",
+        "index.html", "startup.js", "format.js", "api.js", "lan.js", "charts.js",
         "history.js", "settings.js", "app.js", "i18n.js", "prefs.js",
         "styles.css", "favicon.svg",
     )

@@ -13,7 +13,7 @@
   const TOS_LOGIN_URL = "/tos/";
   const POLL_MS = 110;
   const PAGE_SIZES = [10, 25, 50, 100]; // results a page of the History list can hold
-  const VIEWS = ["test", "history", "settings"];
+  const VIEWS = ["test", "history", "monitor", "settings"];
 
   const I18N = window.NASpeedI18n;
   const prefs = window.NASpeedPrefs;
@@ -23,6 +23,7 @@
   const chartsMod = window.NASpeedCharts;
   const historyMod = window.NASpeedHistory;
   const settingsMod = window.NASpeedSettings;
+  const lanMod = window.NASpeedLan;
 
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   const darkScheme = window.matchMedia("(prefers-color-scheme: dark)");
@@ -69,6 +70,8 @@
     info: null,
     settings: {},
     providers: [],
+    network: null,
+    schedule: null,
     providerId: "",
     serverChoice: {}, // provider id -> {id, label, sub}
     confirmedLookups: {}, // permission to contact the catalogue in this tab
@@ -81,6 +84,9 @@
     startWarning: "",
     stopError: "",
     test: null, // live state of the test started or followed from this page
+    compare: null, // active or last multi-provider comparison snapshot
+    compareSelection: null, // array of selected provider IDs in #dlg-compare
+    noticeAction: null, // callback when accepting the provider notice dialog
     pinned: null, // a saved result opened from the history
     lastResult: null,
     lastShown: null, // lastResult set aside while a test starts, back if the start fails
@@ -91,8 +97,15 @@
     historyError: "",
     historyNotice: "",
     exporting: false,
+    importing: false,
     historyCount: 0,
     historyFilter: "",
+    historyRange: "all",
+    historyTrigger: "all",
+    historyServer: "",
+    historyTrendMode: "hour",
+    shareResult: null,
+    lan: { status: "idle", phase: "", progress: 0, ping: null, down: null, up: null, elapsed: 0, error: null },
     historyPage: 1,
     historyPageSize: savedPageSize(),
     chartItems: [],
@@ -258,10 +271,26 @@
     return I18N.langs[code] ? code : "";
   }
 
+  function browserLang() {
+    if (typeof navigator === "undefined") {
+      return "";
+    }
+    const list = Array.isArray(navigator.languages) && navigator.languages.length
+      ? navigator.languages
+      : (navigator.language ? [navigator.language] : []);
+    for (let i = 0; i < list.length; i += 1) {
+      const hit = matchLang(list[i]);
+      if (hit) {
+        return hit;
+      }
+    }
+    return "";
+  }
+
   /* The language is saved in the NAS settings. The browser keeps a copy only
-     to paint the first frame in the right language; with neither, English. */
+     to paint the first frame in the right language; if unset, follow browser. */
   function cachedLang() {
-    return matchLang(prefs.get("language")) || matchLang(prefs.get("lang")) || I18N.fallback;
+    return matchLang(prefs.get("language")) || matchLang(prefs.get("lang")) || browserLang() || I18N.fallback;
   }
 
   /* Follow the language saved on the NAS. A choice made with a version that
@@ -283,7 +312,7 @@
     } else if (saved && legacy) {
       prefs.set("lang", "");
     }
-    saved = saved || I18N.fallback;
+    saved = saved || browserLang() || I18N.fallback;
     prefs.set("language", saved);
     if (saved !== lang) {
       applyLanguage(saved);
@@ -438,7 +467,11 @@
   }
 
   function setPairs(list, pairs) {
-    const signature = pairs.map((pair) => pair[0] + "=" + pair[1]).join("|");
+    const signature = pairs.map((pair) => {
+      const val = pair[1];
+      const sig = val && typeof val === "object" && "sig" in val ? val.sig : val;
+      return pair[0] + "=" + sig;
+    }).join("|");
     if (list.dataset.sig === signature) {
       return;
     }
@@ -446,9 +479,28 @@
     list.textContent = "";
     pairs.forEach((pair) => {
       const group = el("div");
-      group.append(el("dt", "", pair[0]), el("dd", String(pair[1]).length > 22 ? "long" : "", pair[1]));
+      const val = pair[1];
+      if (val && typeof val === "object" && val.node) {
+        const dd = el("dd");
+        dd.append(val.node);
+        group.append(el("dt", "", pair[0]), dd);
+      } else {
+        group.append(el("dt", "", pair[0]), el("dd", String(val).length > 22 ? "long" : "", val));
+      }
       list.append(group);
     });
+  }
+
+  function bloatBadge(bloat, includeDelta) {
+    const wrap = el("span", "bloat-inline");
+    wrap.title = t("bloat.tooltip");
+    const grade = el("span", "bloat-grade", bloat.grade);
+    grade.dataset.grade = bloat.grade;
+    wrap.append(grade);
+    if (includeDelta && format.isNumber(bloat.delta_ms)) {
+      wrap.append(el("span", "bloat-delta", "+" + fmtMs(bloat.delta_ms) + " ms"));
+    }
+    return wrap;
   }
 
   function serverLine(server) {
@@ -485,9 +537,11 @@
   const charts = chartsMod.createCharts({
     state,
     $,
+    el,
     svgEl,
     format,
     t,
+    tn,
     fmtMs,
     fmtSpeed,
     fmtSpeedUnit,
@@ -527,6 +581,7 @@
     fmtDate,
     serverLine,
     setPairs,
+    bloatBadge,
     cpuFacts,
     historyChangedError: () => new apiMod.ApiError(409, "history_changed"),
     markSeg: (id, value) => { settingsUi.markSeg(id, value); },
@@ -538,7 +593,8 @@
     loadLast: () => loadLast(),
     getLang: () => lang,
     getHistoryLanguage: () => historyLanguage,
-    setHistoryLanguage: (value) => { historyLanguage = value; }
+    setHistoryLanguage: (value) => { historyLanguage = value; },
+    openShare: (item) => { openShare(item); }
   });
 
   const settingsUi = settingsMod.createSettings({
@@ -549,6 +605,9 @@
     t,
     has,
     fmtInt,
+    fmtBytes,
+    fmtDate,
+    errorText,
     api: (...args) => api(...args),
     renderTest: (...args) => renderTest(...args)
   });
@@ -632,16 +691,34 @@
   }
 
   function formatSummary(model) {
-    const down = model.down ? fmtSpeedUnit(model.down.value) : "—";
-    const up = model.up ? fmtSpeedUnit(model.up.value) : "—";
+    const parts = [];
+    if (model.down) {
+      parts.push(t("hist.col.down") + ": " + fmtSpeedUnit(model.down.value));
+    }
+    if (model.up) {
+      parts.push(t("hist.col.up") + ": " + fmtSpeedUnit(model.up.value));
+    }
     const ping = model.ping && format.isNumber(model.ping.latency) ? fmtMs(model.ping.latency) + " ms" : "—";
     const jitter = model.ping && format.isNumber(model.ping.jitter)
       ? t("fact.jitter", { v: fmtMs(model.ping.jitter) })
       : "";
+    parts.push(t("hist.col.ping") + ": " + format.joined([ping, jitter]));
+    if (model.bufferbloat && model.bufferbloat.grade) {
+      parts.push(t("fact.bloat", { grade: model.bufferbloat.grade, ms: fmtMs(model.bufferbloat.delta_ms) }));
+    }
+    if (model.nic && model.nic.name) {
+      parts.push(t("route.nic") + ": " + format.nicLabel(model.nic));
+    }
+    if (model.sla && model.sla.status) {
+      parts.push(t("hist.col.sla") + ": " + (
+        model.sla.status === "below"
+          ? t("hist.sla.below", { breaches: (model.sla.breaches || []).join(", ") })
+          : t("hist.sla.ok")
+      ));
+    }
     return [
       format.joined(["NASpeed", fmtDate(model.ts), model.providerName, serverLine(model.server)]),
-      t("hist.col.down") + ": " + down + " · " + t("hist.col.up") + ": " + up + " · " +
-        t("hist.col.ping") + ": " + format.joined([ping, jitter])
+      parts.join(" · ")
     ].join("\n");
   }
 
@@ -697,11 +774,20 @@
     let sub;
     let tone = "";
     let progress = 0;
+    const cmp = model && model.compare ? model.compare : state.compare;
     if (!model) {
       title = state.starting ? t("status.init") : t("status.ready");
       sub = t("status.ready.sub");
     } else if (model.status === "running") {
-      title = has("status." + model.phase) ? t("status." + model.phase) : t("status.init");
+      if (model.compare && !model.compare.done) {
+        title = t("compare.running", {
+          i: fmtInt((model.compare.index || 0) + 1),
+          total: fmtInt(model.compare.total),
+          name: model.providerName || ""
+        });
+      } else {
+        title = has("status." + model.phase) ? t("status." + model.phase) : t("status.init");
+      }
       sub = format.joined([model.providerName, serverLine(model.server), liveProgressNote(model), state.startWarning, state.stopError]);
       progress = model.progress;
       announce(title);
@@ -727,6 +813,14 @@
     if (limit) {
       sub = format.joined([sub, t("status.cpu." + limit)]);
     }
+    if (model && model.status === "done" && model.sla && model.sla.status === "below") {
+      sub = format.joined([sub, t("status.sla.below")]);
+    }
+    if (model && model.status === "done" && model.nic && Array.isArray(model.nic.warnings) && model.nic.warnings.length) {
+      sub = format.joined(
+        [sub].concat(model.nic.warnings.map((w) => (has("status.nic." + w) ? t("status.nic." + w) : "")))
+      );
+    }
     $("status-title").textContent = title;
     $("status-sub").textContent = sub;
     $("tile-status").dataset.tone = tone;
@@ -739,31 +833,66 @@
     ].forEach(([tile, phase]) => {
       $("tile-" + tile).dataset.active = String(activePhase === phase);
     });
+    const canCompare = !!cmp && ((cmp.results && cmp.results.length > 0) || !!cmp.done);
     const canUnpin = !!model && model.kind === "saved";
+    const canShare = !!model && model.status === "done";
     const canCopy = !!model && model.status === "done";
+    $("status-compare").hidden = !canCompare;
     $("status-unpin").hidden = !canUnpin;
+    $("status-share").hidden = !canShare;
     $("status-copy").hidden = !canCopy;
-    $("status-actions").dataset.multi = String(canUnpin && canCopy);
-    $("status-actions").hidden = !canUnpin && !canCopy;
+    const actionCount = (canCompare ? 1 : 0) + (canUnpin ? 1 : 0) + (canShare ? 1 : 0) + (canCopy ? 1 : 0);
+    $("status-actions").dataset.multi = String(actionCount > 1);
+    $("status-actions").hidden = actionCount === 0;
   }
 
   function renderPing(model, instant) {
     const ping = model && model.ping;
     const lit = !!ping && format.isNumber(ping.latency);
+    const bloatNode = $("ping-bloat");
     $("tile-ping").dataset.lit = String(lit);
     if (!lit) {
       charts.setTween("ping", null, true);
+      bloatNode.hidden = true;
+      delete $("ping-bloat-grade").dataset.grade;
       return;
     }
     charts.setTween("ping", ping.latency, instant);
     const facts = [
-      t("fact.jitter", { v: fmtMs(ping.jitter) }),
-      t("fact.range", { low: fmtMs(ping.low), high: fmtMs(ping.high) })
+      t("fact.jitter", { v: fmtMs(ping.jitter) })
     ];
+    if (format.isNumber(ping.p95)) {
+      facts.push(t("fact.p95", { v: fmtMs(ping.p95) }));
+    }
+    facts.push(t("fact.range", { low: fmtMs(ping.low), high: fmtMs(ping.high) }));
     if (ping.loss > 0 && ping.loss < 1 && ping.count) {
       facts.push(tn("fact.lost", Math.round((ping.count * ping.loss) / (1 - ping.loss))));
     }
     setFacts("ping-facts", facts);
+    if (model.bufferbloat && model.bufferbloat.grade) {
+      const bloat = model.bufferbloat;
+      const gradeNode = $("ping-bloat-grade");
+      gradeNode.textContent = bloat.grade;
+      gradeNode.dataset.grade = bloat.grade;
+      $("ping-bloat-label").textContent = t("compare.col.bloat");
+      $("ping-bloat-meta").textContent = format.isNumber(bloat.delta_ms)
+        ? "+" + fmtMs(bloat.delta_ms) + " ms"
+        : "—";
+      const dirParts = [];
+      if (format.isNumber(bloat.down_delta_ms)) {
+        dirParts.push("↓ +" + fmtMs(bloat.down_delta_ms) + " ms");
+      }
+      if (format.isNumber(bloat.up_delta_ms)) {
+        dirParts.push("↑ +" + fmtMs(bloat.up_delta_ms) + " ms");
+      }
+      bloatNode.title = dirParts.length
+        ? t("bloat.tooltip") + " (" + dirParts.join(" · ") + ")"
+        : t("bloat.tooltip");
+      bloatNode.hidden = false;
+    } else {
+      bloatNode.hidden = true;
+      delete $("ping-bloat-grade").dataset.grade;
+    }
   }
 
   function renderDirection(kind, model, instant) {
@@ -799,6 +928,21 @@
       if (format.isNumber(direction.latency)) {
         facts.push(t("fact.loaded", { v: fmtMs(direction.latency) }));
       }
+      if (format.isNumber(direction.latencyP95)) {
+        facts.push(t("fact.p95", { v: fmtMs(direction.latencyP95) }));
+      }
+      if (direction.tcp && direction.tcp.retrans > 0) {
+        facts.push(tn("fact.retrans", direction.tcp.retrans));
+      }
+      if (format.isNumber(direction.serverMbps)) {
+        facts.push(t("fact.serverMbps", { v: fmtSpeedUnit(direction.serverMbps) }));
+      }
+      if (model.sla) {
+        const pct = kind === "down" ? model.sla.download_pct : kind === "up" ? model.sla.upload_pct : null;
+        if (format.isNumber(pct)) {
+          facts.push(t("fact.slaPct", { pct: fmtInt(pct) }));
+        }
+      }
       facts = facts.concat(cpuFacts(direction.cpu).filter(Boolean));
     }
     setFacts(kind + "-facts", facts);
@@ -816,15 +960,20 @@
         model.family ? t("route.ip") + " (IPv" + model.family + ")" : t("route.ip"),
         client.ip || "—"
       ]);
+      if (model.nic && model.nic.name) {
+        pairs.push([t("route.nic"), format.nicLabel(model.nic)]);
+      }
       pairs.push([t("route.data"), bytes ? fmtBytes(bytes) : "—"]);
       pairs.push([t("route.time"), fmtSeconds(model.elapsed)]);
     } else {
       const settings = state.settings || {};
       const durations = (state.info && state.info.options && state.info.options.durations) || {};
       const duration = settings.duration || "standard";
+      const mode = settings.test_mode || "full";
+      const modeLabel = mode !== "full" && has("mode." + mode) ? " · " + t("mode." + mode) : "";
       pairs.push([
         t("route.measure"),
-        t("duration." + duration) + (durations[duration] ? " · " + durations[duration] + " s" : "")
+        t("duration." + duration) + (durations[duration] ? " · " + durations[duration] + " s" : "") + modeLabel
       ]);
       pairs.push([
         t("route.connections"),
@@ -840,6 +989,18 @@
           ? t("value.off")
           : t("history.of", { n: fmtInt(state.historyCount), max: fmtInt(settings.history_limit || 0) })
       ]);
+      if (settings.source_ip) {
+        pairs.push([t("route.sourceIp"), settings.source_ip]);
+      }
+      if (settings.schedule_enabled) {
+        const hrs = settings.schedule_interval_hours || 6;
+        pairs.push([
+          t("route.schedule"),
+          hrs >= 24 && hrs % 24 === 0
+            ? t("set.sched.days", { n: fmtInt(hrs / 24) })
+            : t("set.sched.hours", { n: fmtInt(hrs) })
+        ]);
+      }
     }
     setPairs($("route-list"), pairs);
   }
@@ -904,6 +1065,7 @@
       change.hidden = false;
       change.disabled = busy;
     }
+    $("compare-open").disabled = busy || state.providers.length < 2;
 
     const action = $("action");
     action.textContent = t(state.running ? "action.stop" : state.starting ? "action.starting" : "action.start");
@@ -924,12 +1086,19 @@
     renderDirection("up", model, instant);
     renderRoute(model);
     renderControls();
+    if ($("dlg-compare").open) {
+      renderCompareDialog();
+    }
     charts.markTracesDirty();
   }
 
   /* ---- Running a test --------------------------------------------------- */
 
+  let pollToken = 0;
+  let lastSeq = 0;
+
   function stopPolling() {
+    pollToken += 1;
     state.polling = false;
     if (state.pollTimer) {
       window.clearTimeout(state.pollTimer);
@@ -943,33 +1112,37 @@
     }
     state.polling = true;
     state.pollFailures = 0;
-    pollOnce();
+    pollToken += 1;
+    pollOnce(pollToken);
   }
 
-  function pollOnce() {
-    if (!state.polling) {
+  function pollOnce(token) {
+    if (!state.polling || token !== pollToken) {
       return;
     }
     api("GET", "/state").then(
       (data) => {
-        if (!state.polling) {
+        if (!state.polling || token !== pollToken) {
           return;
         }
         state.pollFailures = 0;
         if (data.test) {
           state.test = data.test;
+          if (data.test.compare) {
+            state.compare = data.test.compare;
+          }
         }
         state.running = !!data.running;
         if (state.running) {
           renderTest();
-          state.pollTimer = window.setTimeout(pollOnce, POLL_MS);
+          state.pollTimer = window.setTimeout(() => { pollOnce(token); }, POLL_MS);
           return;
         }
         stopPolling();
         testEnded();
       },
       () => {
-        if (!state.polling || state.gate) {
+        if (!state.polling || token !== pollToken || state.gate) {
           return;
         }
         state.pollFailures += 1;
@@ -987,7 +1160,7 @@
           renderTest();
           return;
         }
-        state.pollTimer = window.setTimeout(pollOnce, 600);
+        state.pollTimer = window.setTimeout(() => { pollOnce(token); }, 600);
       }
     );
   }
@@ -997,6 +1170,9 @@
     state.startedTestId = null;
     state.stopError = "";
     const test = state.test;
+    if (test && test.compare) {
+      state.compare = test.compare;
+    }
     renderTest();
     if (test && test.status === "done" && test.result) {
       const result = test.result;
@@ -1020,6 +1196,38 @@
     });
   }
 
+  function mirrorAcceptedNotice(provider, accepted, hide) {
+    if (!accepted || !provider || !provider.notice) {
+      return;
+    }
+    const notices = state.settings.accepted_notices || {};
+    notices[provider.notice] = notices[provider.notice] || Math.floor(Date.now() / 1000);
+    state.settings.accepted_notices = notices;
+    if (hide) {
+      state.settings.hidden_notices = state.settings.hidden_notices || {};
+      state.settings.hidden_notices[provider.notice] = true;
+      settingsUi.syncSettings();
+    }
+  }
+
+  function beginStartState(clearCompare) {
+    lastSeq += 1;
+    showView("test");
+    state.starting = true;
+    state.startedTestId = null;
+    state.startWarning = "";
+    state.stopError = "";
+    state.pinned = null;
+    state.test = null;
+    if (clearCompare) {
+      state.compare = null;
+    }
+    state.lastShown = state.lastResult;
+    state.lastResult = null;
+    state.announced = "";
+    renderTest();
+  }
+
   function startTest(accepted, hide) {
     const provider = currentProvider();
     if (state.running || state.starting || !state.info || !provider) {
@@ -1029,20 +1237,10 @@
     // never accepted, the server answers notice_required and the notice opens anyway.
     const hidden = state.settings.hidden_notices || {};
     if (provider.notice && !accepted && !hidden[provider.notice]) {
-      openNotice(provider);
+      openNotice(provider, (nextHide) => { startTest(true, nextHide); });
       return;
     }
-    showView("test");
-    state.starting = true;
-    state.startedTestId = null;
-    state.startWarning = "";
-    state.stopError = "";
-    state.pinned = null;
-    state.test = null;
-    state.lastShown = state.lastResult;
-    state.lastResult = null;
-    state.announced = "";
-    renderTest();
+    beginStartState(false);
     const choice = state.serverChoice[provider.id];
     api("POST", "/test/start", {
       provider: provider.id,
@@ -1051,17 +1249,7 @@
       hide_notice: !!(accepted && hide)
     }).then(
       (data) => {
-        if (accepted && provider.notice) {
-          // Mirror what the server has just stored.
-          const notices = state.settings.accepted_notices || {};
-          notices[provider.notice] = notices[provider.notice] || Math.floor(Date.now() / 1000);
-          state.settings.accepted_notices = notices;
-          if (hide) {
-            state.settings.hidden_notices = state.settings.hidden_notices || {};
-            state.settings.hidden_notices[provider.notice] = true;
-            settingsUi.syncSettings();
-          }
-        }
+        mirrorAcceptedNotice(provider, accepted, hide);
         state.starting = false;
         state.test = data.test;
         state.startedTestId = data.test.id;
@@ -1075,7 +1263,7 @@
         state.lastResult = state.lastShown || null;
         if (error.code === "notice_required") {
           renderTest();
-          openNotice(provider);
+          openNotice(provider, (nextHide) => { startTest(true, nextHide); });
         } else if (error.code === "busy") {
           // Someone else started a test: follow it.
           state.running = true;
@@ -1098,10 +1286,14 @@
     if (!state.running || state.stopping || !state.test || !state.test.id) {
       return;
     }
+    const targetId = state.test.id;
     state.stopping = true;
     state.stopError = "";
     renderControls();
-    api("POST", "/test/stop", { id: state.test.id }).catch((error) => {
+    api("POST", "/test/stop", { id: targetId }).catch((error) => {
+      if (!state.running || !state.test || state.test.id !== targetId) {
+        return;
+      }
       state.stopping = false;
       if (!state.gate) {
         state.stopError = errorText(error);
@@ -1112,8 +1304,12 @@
   }
 
   function loadLast() {
+    const seq = ++lastSeq;
     return api("GET", "/history?limit=1").then(
       (data) => {
+        if (seq !== lastSeq || state.running || state.starting) {
+          return;
+        }
         state.lastResult = (data.items && data.items[0]) || null;
         state.historyCount = data.count || 0;
       },
@@ -1135,14 +1331,22 @@
     resyncedAt = now;
     api("GET", "/state")
       .then((live) => {
+        if (state.gate || state.running || state.starting) {
+          return null;
+        }
         if (live.running && live.test) {
           state.test = live.test;
+          if (live.test.compare) {
+            state.compare = live.test.compare;
+          }
           state.running = true;
           startPolling();
           return null;
         }
         return loadLast().then(() => {
-          renderTest();
+          if (!state.running && !state.starting) {
+            renderTest();
+          }
           if (state.view === "history") {
             loadHistory();
           }
@@ -1153,9 +1357,356 @@
       });
   }
 
+  /* ---- Multi-provider comparison --------------------------------------- */
+
+  function selectedCompareIds() {
+    if (!Array.isArray(state.compareSelection)) {
+      const defaults = state.providers.filter((p) => !p.notice).map((p) => p.id);
+      state.compareSelection = defaults.length >= 2
+        ? defaults.slice(0, 4)
+        : state.providers.slice(0, Math.min(4, state.providers.length)).map((p) => p.id);
+    }
+    return state.compareSelection.slice();
+  }
+
+  function formatCompareSummary(cmp) {
+    if (!cmp || !cmp.results || !cmp.results.length) {
+      return "";
+    }
+    return cmp.results.map((res) => {
+      const down = res.download ? fmtSpeedUnit(res.download.mbps) : "—";
+      const up = res.upload ? fmtSpeedUnit(res.upload.mbps) : "—";
+      const ping = res.ping && format.isNumber(res.ping.latency) ? fmtMs(res.ping.latency) + " ms" : "—";
+      const bloat = res.bufferbloat && res.bufferbloat.grade
+        ? " · " + t("fact.bloat", { grade: res.bufferbloat.grade, ms: fmtMs(res.bufferbloat.delta_ms) })
+        : "";
+      return (res.provider_name || res.provider) + ": " + down + " / " + up + " · " + ping + bloat;
+    }).join("\n");
+  }
+
+  function renderCompareDialog() {
+    const selected = new Set(selectedCompareIds());
+    const picks = $("compare-picks");
+    picks.textContent = "";
+    const busy = state.running || state.starting;
+    state.providers.forEach((provider) => {
+      const label = el("label", "compare-pick");
+      const box = el("input");
+      box.type = "checkbox";
+      box.checked = selected.has(provider.id);
+      box.disabled = busy;
+      box.addEventListener("change", () => {
+        const next = state.providers
+          .map((p) => (p.id === provider.id ? (box.checked ? p.id : "") : (selected.has(p.id) ? p.id : "")))
+          .filter(Boolean);
+        state.compareSelection = next;
+        renderCompareDialog();
+      });
+      label.append(box, el("span", "", provider.name));
+      picks.append(label);
+    });
+
+    const cmp = (state.test && state.test.compare) || state.compare;
+    const results = (cmp && cmp.results) || [];
+    const errors = (cmp && cmp.errors) || {};
+    const errKeys = Object.keys(errors);
+    const body = $("compare-body");
+    body.textContent = "";
+    results.forEach((res) => {
+      const row = el("tr");
+      const bloatCell = el("td");
+      if (res.bufferbloat && res.bufferbloat.grade) {
+        bloatCell.append(bloatBadge(res.bufferbloat, true));
+      } else {
+        bloatCell.textContent = "—";
+      }
+      row.append(
+        el("td", "", res.provider_name || res.provider),
+        el("td", "num", res.download ? fmtSpeedTable(res.download.mbps) : "—"),
+        el("td", "num", res.upload ? fmtSpeedTable(res.upload.mbps) : "—"),
+        el("td", "num", res.ping && format.isNumber(res.ping.latency) ? fmtMs(res.ping.latency) + " ms" : "—"),
+        bloatCell
+      );
+      body.append(row);
+    });
+    errKeys.forEach((pid) => {
+      const prov = state.providers.find((p) => p.id === pid);
+      const row = el("tr", "compare-err");
+      row.append(el("td", "", prov ? prov.name : pid));
+      const msg = el("td", "", errorText(errors[pid]));
+      msg.setAttribute("colspan", "4");
+      row.append(msg);
+      body.append(row);
+    });
+    $("compare-table-wrap").hidden = results.length === 0 && errKeys.length === 0;
+    $("compare-copy").hidden = results.length === 0;
+
+    let statusText = "";
+    if (busy && cmp && !cmp.done) {
+      const cur = (cmp.providers && cmp.providers[cmp.index || 0]) || {};
+      statusText = t("compare.running", {
+        i: fmtInt((cmp.index || 0) + 1),
+        total: fmtInt(cmp.total || 0),
+        name: cur.name || ""
+      });
+    } else if (selected.size < 2 || selected.size > 4) {
+      statusText = t("compare.min");
+    }
+    $("compare-status").textContent = statusText;
+    $("compare-start").disabled = busy || selected.size < 2 || selected.size > 4;
+  }
+
+  function openCompare() {
+    if (!state.info || state.providers.length < 2) {
+      return;
+    }
+    renderCompareDialog();
+    $("dlg-compare").showModal();
+  }
+
+  function startCompare(accepted, hide) {
+    const selected = selectedCompareIds();
+    if (state.running || state.starting || !state.info || selected.length < 2 || selected.length > 4) {
+      return;
+    }
+    const chosen = selected.map((id) => state.providers.find((p) => p.id === id)).filter(Boolean);
+    const hidden = state.settings.hidden_notices || {};
+    const noticed = chosen.find((p) => p.notice && !accepted && !hidden[p.notice]);
+    if (noticed) {
+      $("dlg-compare").close();
+      openNotice(noticed, (nextHide) => { startCompare(true, nextHide); });
+      return;
+    }
+    $("dlg-compare").close();
+    beginStartState(true);
+    api("POST", "/compare/start", {
+      providers: selected,
+      accept_notice: !!accepted,
+      hide_notice: !!(accepted && hide)
+    }).then(
+      (data) => {
+        if (accepted) {
+          chosen.forEach((p) => { mirrorAcceptedNotice(p, accepted, hide); });
+        }
+        state.starting = false;
+        state.test = data.test;
+        state.compare = data.test.compare || null;
+        state.startedTestId = data.test.id;
+        state.running = true;
+        renderTest();
+        startPolling();
+      },
+      (error) => {
+        state.starting = false;
+        state.lastResult = state.lastShown || null;
+        if (error.code === "notice_required") {
+          const noticeProv = chosen.find((p) => p.notice) || currentProvider();
+          renderTest();
+          if (noticeProv) {
+            openNotice(noticeProv, (nextHide) => { startCompare(true, nextHide); });
+          }
+        } else if (error.code === "busy") {
+          state.running = true;
+          renderTest();
+          startPolling();
+        } else if (error.code !== "gated" && !state.gate) {
+          state.test = {
+            status: "error",
+            phase: "done",
+            provider: chosen[0] || currentProvider(),
+            error: { code: error.code, detail: error.detail }
+          };
+          renderTest();
+        }
+      }
+    );
+  }
+
+  /* ---- Share card & LAN test ------------------------------------------- */
+
+  let lanRunner = null;
+
+  function normalizeShareItem(item) {
+    if (!item) {
+      return null;
+    }
+    if (item.download || item.upload) {
+      return item;
+    }
+    return {
+      ts: item.ts,
+      provider: item.provider,
+      provider_name: item.providerName || item.provider,
+      server: item.server,
+      client: item.client,
+      ping: item.ping,
+      download: item.down ? { mbps: item.down.value } : null,
+      upload: item.up ? { mbps: item.up.value } : null,
+      bufferbloat: item.bufferbloat,
+      nic: item.nic,
+      note: item.note || ""
+    };
+  }
+
+  function renderShareCard() {
+    if (!state.shareResult) {
+      return;
+    }
+    const hidePrivacy = $("share-hide-privacy").getAttribute("aria-checked") !== "false";
+    const item = state.shareResult;
+    const svg = format.buildShareCardSvg(item, {
+      hidePrivacy,
+      title: "NASpeed",
+      downLabel: t("hist.col.down"),
+      upLabel: t("hist.col.up"),
+      pingLabel: t("hist.col.ping"),
+      bloatLabel: t("compare.col.bloat"),
+      speedFmt: fmtSpeedUnit,
+      msFmt: (v) => (format.isNumber(v) ? fmtMs(v) + " ms" : "—"),
+      dateText: format.isNumber(item.ts) ? fmtDate(item.ts) : "",
+      serverText: serverLine(item.server)
+    });
+    const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    $("share-img").src = uri;
+    $("share-dl-svg").href = uri;
+    $("share-note").textContent = t(hidePrivacy ? "share.privacy_hidden" : "share.privacy_shown");
+  }
+
+  function openShare(item) {
+    const norm = normalizeShareItem(item);
+    if (!norm) {
+      return;
+    }
+    state.shareResult = norm;
+    $("share-hide-privacy").setAttribute("aria-checked", "true");
+    renderShareCard();
+    $("dlg-share").showModal();
+  }
+
+  function downloadSharePng() {
+    const href = $("share-dl-svg").href;
+    if (!href) {
+      return;
+    }
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = 800;
+      canvas.height = 420;
+      const ctx = canvas.getContext && canvas.getContext("2d");
+      if (!ctx || typeof Image !== "function") {
+        $("share-note").textContent = t("share.png_fallback");
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        try {
+          ctx.drawImage(img, 0, 0, 800, 420);
+          const pngUrl = canvas.toDataURL("image/png");
+          const link = document.createElement("a");
+          link.href = pngUrl;
+          link.download = "naspeed-card.png";
+          document.body.append(link);
+          link.click();
+          link.remove();
+        } catch (err) {
+          $("share-note").textContent = t("share.png_fallback");
+        }
+      };
+      img.onerror = () => {
+        $("share-note").textContent = t("share.png_fallback");
+      };
+      img.src = href;
+    } catch (err) {
+      $("share-note").textContent = t("share.png_fallback");
+    }
+  }
+
+  function ensureLanRunner() {
+    if (!lanRunner) {
+      lanRunner = lanMod.createLanRunner({
+        baseUrl: API,
+        requestOptions: apiMod.requestOptions,
+        onUpdate: (snap) => {
+          state.lan = snap;
+          renderLan();
+        }
+      });
+    }
+    return lanRunner;
+  }
+
+  function renderLan() {
+    const snap = state.lan || {};
+    const isRunning = snap.status === "running";
+    const downMbps = snap.down && format.isNumber(snap.down.mbps) ? snap.down.mbps : null;
+    const upMbps = snap.up && format.isNumber(snap.up.mbps) ? snap.up.mbps : null;
+    $("lan-down-val").textContent = format.isNumber(downMbps) ? fmtSpeedUnit(downMbps) : "—";
+    $("lan-up-val").textContent = format.isNumber(upMbps) ? fmtSpeedUnit(upMbps) : "—";
+    if (snap.ping && format.isNumber(snap.ping.latency)) {
+      $("lan-ping-val").textContent = format.joined([
+        fmtMs(snap.ping.latency) + " ms",
+        format.isNumber(snap.ping.jitter) ? t("fact.jitter", { v: fmtMs(snap.ping.jitter) }) : ""
+      ]);
+    } else {
+      $("lan-ping-val").textContent = "—";
+    }
+    const pct = Math.max(0, Math.min(100, Math.round((snap.progress || 0) * 100)));
+    $("lan-progress").style.width = pct + "%";
+    $("lan-start").textContent = t(isRunning ? "lan.stop" : "lan.start");
+    if (snap.status === "error") {
+      $("lan-status").textContent = t("lan.error", {
+        detail: snap.error ? errorText(snap.error) : t("err.generic")
+      });
+    } else if (isRunning) {
+      $("lan-status").textContent = has("lan.phase." + snap.phase) ? t("lan.phase." + snap.phase) : "";
+    } else if (snap.status === "cancelled") {
+      $("lan-status").textContent = t("lan.cancelled");
+    } else if (snap.status === "done") {
+      $("lan-status").textContent = t("lan.done");
+    } else {
+      $("lan-status").textContent = "";
+    }
+    $("lan-copy").hidden = isRunning || (!format.isNumber(downMbps) && !format.isNumber(upMbps));
+  }
+
+  function openLan() {
+    ensureLanRunner();
+    renderLan();
+    $("dlg-lan").showModal();
+  }
+
+  function toggleLan() {
+    const runner = ensureLanRunner();
+    if (runner.running()) {
+      runner.stop();
+    } else {
+      runner.start();
+    }
+  }
+
+  function formatLanSummary() {
+    const snap = state.lan || {};
+    const downMbps = snap.down && format.isNumber(snap.down.mbps) ? snap.down.mbps : null;
+    const upMbps = snap.up && format.isNumber(snap.up.mbps) ? snap.up.mbps : null;
+    const parts = [];
+    if (format.isNumber(downMbps)) {
+      parts.push(t("hist.col.down") + ": " + fmtSpeedUnit(downMbps));
+    }
+    if (format.isNumber(upMbps)) {
+      parts.push(t("hist.col.up") + ": " + fmtSpeedUnit(upMbps));
+    }
+    if (snap.ping && format.isNumber(snap.ping.latency)) {
+      parts.push(t("hist.col.ping") + ": " + fmtMs(snap.ping.latency) + " ms");
+    }
+    return t("lan.title") + "\n" + parts.join(" · ");
+  }
+
   /* ---- Dialogs ---------------------------------------------------------- */
 
-  function openNotice(provider) {
+  function openNotice(provider, onAccept) {
+    state.noticeAction = typeof onAccept === "function"
+      ? onAccept
+      : (hide) => { startTest(true, hide); };
     $("dlg-notice-body").textContent = has("notice." + provider.notice) ? t("notice." + provider.notice) : "";
     const link = $("dlg-notice-link");
     const safe = /^https:\/\//.test(provider.notice_url || "");
@@ -1201,7 +1752,7 @@
     } else {
       text.append(
         el("span", "row-main", format.serverLabel(server)),
-        el("span", "row-sub", format.joined([server.country, server.host]))
+        el("span", "row-sub", format.joined([server.custom ? t("servers.customTag") : server.country, server.host]))
       );
       row.append(
         text,
@@ -1365,6 +1916,7 @@
     if (name !== "history") {
       historyUi.disconnectObserver();
       historyUi.resetDownload();
+      historyUi.resetJsonDownload();
     }
     VIEWS.forEach((view) => {
       $("view-" + view).hidden = view !== name;
@@ -1389,6 +1941,10 @@
       }
       updateChartSteps();
       loadHistory();
+    }
+    if (name === "monitor" && state.info && !state.gate) {
+      settingsUi.loadSchedule();
+      settingsUi.loadNetwork();
     }
     if (name === "test") {
       renderTest();
@@ -1429,6 +1985,9 @@
     window.addEventListener("pagehide", () => {
       if (state.running && !state.gate && state.startedTestId && state.test && state.test.id === state.startedTestId) {
         apiClient.stopOnExit(state.startedTestId);
+      }
+      if (lanRunner && lanRunner.running()) {
+        lanRunner.stop();
       }
     });
 
@@ -1503,7 +2062,13 @@
     $("dlg-notice-ok").addEventListener("click", () => {
       const hide = $("dlg-notice-hide").checked;
       $("dlg-notice").close();
-      startTest(true, hide);
+      const action = state.noticeAction;
+      state.noticeAction = null;
+      if (action) {
+        action(hide);
+      } else {
+        startTest(true, hide);
+      }
     });
     $("dlg-confirm-ok").addEventListener("click", () => {
       const done = confirmDone;
@@ -1521,22 +2086,80 @@
       }
     });
 
+    $("compare-open").addEventListener("click", openCompare);
+    $("status-compare").addEventListener("click", openCompare);
+    $("compare-start").addEventListener("click", () => { startCompare(false); });
+    $("compare-copy").addEventListener("click", () => {
+      const cmp = (state.test && state.test.compare) || state.compare;
+      copyWithFeedback($("compare-copy"), formatCompareSummary(cmp));
+    });
+    $("custom-srv-add").addEventListener("click", () => {
+      settingsUi.addCustomServer();
+    });
+
     $("status-unpin").addEventListener("click", () => {
       state.pinned = null;
       renderTest();
       $("status-title").focus();
+    });
+    $("status-share").addEventListener("click", () => {
+      openShare(state.model);
     });
     $("status-copy").addEventListener("click", () => {
       if (state.model) {
         copyWithFeedback($("status-copy"), formatSummary(state.model));
       }
     });
+    $("share-hide-privacy").addEventListener("click", () => {
+      const btn = $("share-hide-privacy");
+      btn.setAttribute("aria-checked", String(btn.getAttribute("aria-checked") !== "true"));
+      renderShareCard();
+    });
+    $("share-dl-png").addEventListener("click", downloadSharePng);
+    $("lan-open").addEventListener("click", openLan);
+    $("mon-lan-open").addEventListener("click", openLan);
+    $("lan-start").addEventListener("click", toggleLan);
+    $("lan-copy").addEventListener("click", () => {
+      copyWithFeedback($("lan-copy"), formatLanSummary());
+    });
+    $("dlg-lan").addEventListener("close", () => {
+      if (lanRunner && lanRunner.running()) {
+        lanRunner.stop();
+      }
+    });
 
     $("h-filter").addEventListener("change", (event) => {
       historyUi.setFilter(event.target.value);
     });
+    $("h-range-filter").addEventListener("change", (event) => {
+      historyUi.setFilters({ range: event.target.value });
+    });
+    $("h-trigger-filter").addEventListener("change", (event) => {
+      historyUi.setFilters({ trigger: event.target.value });
+    });
+    $("h-server-filter").addEventListener("change", (event) => {
+      historyUi.setFilters({ server: event.target.value });
+    });
     $("h-filter-clear").addEventListener("click", () => {
-      historyUi.setFilter("");
+      historyUi.setFilters({ provider: "", range: "all", trigger: "all", server: "" });
+    });
+    $("h-trend-mode").addEventListener("change", (event) => {
+      historyUi.setTrendMode(event.target.value);
+    });
+    $("h-compare-open").addEventListener("click", () => {
+      historyUi.openHistCompare();
+    });
+    $("hc-select-a").addEventListener("change", () => { historyUi.renderHistCompare(); });
+    $("hc-select-b").addEventListener("change", () => { historyUi.renderHistCompare(); });
+    $("h-export-json").addEventListener("click", () => { historyUi.exportJson(); });
+    $("h-download-json").addEventListener("click", () => { historyUi.scheduleJsonReset(); });
+    $("h-import-json").addEventListener("click", () => { $("h-import-file").click(); });
+    $("h-import-file").addEventListener("change", (event) => {
+      const file = event.target.files && event.target.files[0];
+      event.target.value = "";
+      if (file) {
+        historyUi.importJsonFile(file);
+      }
     });
     $("h-skyline").addEventListener("keydown", (event) => {
       if (!state.chartItems.length) {
@@ -1619,6 +2242,109 @@
       }
       applyLimit();
     });
+
+    $("set-sched-enabled").addEventListener("click", () => {
+      $("sched-status").textContent = "";
+      const next = $("set-sched-enabled").getAttribute("aria-checked") !== "true";
+      settingsUi.saveSetting({ schedule_enabled: next }, (err) => {
+        $("sched-status").textContent = err && err.code === "notice_required" ? t("err.sched_notice") : errorText(err);
+      });
+    });
+    $("set-sched-provider").addEventListener("change", (event) => {
+      $("sched-status").textContent = "";
+      settingsUi.saveSetting({ schedule_provider: event.target.value }, (err) => {
+        $("sched-status").textContent = err && err.code === "notice_required" ? t("err.sched_notice") : errorText(err);
+      });
+    });
+    $("set-sched-server").addEventListener("change", (event) => {
+      settingsUi.saveSetting({ schedule_server: (event.target.value || "").trim() });
+    });
+    $("set-sched-mode").addEventListener("change", (event) => {
+      settingsUi.saveSetting({ schedule_mode: event.target.value });
+    });
+    $("set-sched-duration").addEventListener("change", (event) => {
+      settingsUi.saveSetting({ schedule_duration: event.target.value });
+    });
+    $("set-sched-budget").addEventListener("change", (event) => {
+      const value = parseInt(event.target.value, 10);
+      if (!format.isNumber(value)) {
+        settingsUi.syncSettings();
+        return;
+      }
+      settingsUi.saveSetting({ schedule_monthly_budget_gb: Math.max(0, Math.min(10000, value)) });
+    });
+    $("set-sched-defer").addEventListener("click", () => {
+      settingsUi.saveSetting({ schedule_defer_busy: $("set-sched-defer").getAttribute("aria-checked") !== "true" });
+    });
+
+    [
+      ["set-sla-down", "sla_download_mbps", 100000],
+      ["set-sla-up", "sla_upload_mbps", 100000],
+      ["set-sla-ping", "sla_max_ping_ms", 10000]
+    ].forEach(([id, key, maxVal]) => {
+      $(id).addEventListener("change", (event) => {
+        const value = parseFloat(event.target.value);
+        if (!format.isNumber(value)) {
+          settingsUi.syncSettings();
+          return;
+        }
+        settingsUi.saveSetting({ [key]: Math.round(Math.max(0, Math.min(maxVal, value)) * 100) / 100 });
+      });
+    });
+    $("set-sla-pct").addEventListener("change", (event) => {
+      const value = parseInt(event.target.value, 10);
+      if (!format.isNumber(value)) {
+        settingsUi.syncSettings();
+        return;
+      }
+      settingsUi.saveSetting({ sla_warn_pct: Math.max(10, Math.min(100, value)) });
+    });
+
+    $("set-webhook-enabled").addEventListener("click", () => {
+      settingsUi.saveSetting({ webhook_enabled: $("set-webhook-enabled").getAttribute("aria-checked") !== "true" });
+    });
+    $("webhook-save").addEventListener("click", () => {
+      settingsUi.saveWebhookUrl();
+    });
+    $("webhook-test").addEventListener("click", () => {
+      settingsUi.testWebhook();
+    });
+
+    $("net-refresh").addEventListener("click", () => {
+      settingsUi.loadNetwork();
+    });
+    $("set-source-ip").addEventListener("change", (event) => {
+      settingsUi.saveSetting({ source_ip: event.target.value });
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || state.gate) {
+        return;
+      }
+      if (document.querySelectorAll("dialog[open]").length > 0) {
+        return;
+      }
+      const target = event.target;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      if (event.key === "1") {
+        showView("test");
+      } else if (event.key === "2") {
+        showView("history");
+      } else if (event.key === "3") {
+        showView("monitor");
+      } else if (event.key === "4") {
+        showView("settings");
+      } else if ((event.key === "r" || event.key === "R") && state.view === "test") {
+        event.preventDefault();
+        if (state.running) {
+          stopTest();
+        } else {
+          startTest(false);
+        }
+      }
+    });
   }
 
   function init() {
@@ -1662,6 +2388,9 @@
         }
         if (live.running && live.test) {
           state.test = live.test;
+          if (live.test.compare) {
+            state.compare = live.test.compare;
+          }
           state.running = true;
           startPolling();
           return null;

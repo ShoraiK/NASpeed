@@ -32,14 +32,15 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 from naspeed import BETA, __version__, auth, cli, config  # noqa: E402
 from naspeed.api import App, StaticFiles, strip_prefix  # noqa: E402
 from naspeed.config import Config, _checkout_root, build_parser, load_config  # noqa: E402
-from naspeed.engine import cpu, latency, netutil  # noqa: E402
+from naspeed.engine import cpu, latency, netinfo, netutil, scheduler, sla, tcpinfo  # noqa: E402
 from naspeed.engine import runner as runner_module  # noqa: E402
 from naspeed.engine.runner import (  # noqa: E402
     StreamScaler, TestError, TestRunner, _recent_rate, _resample, streams_for_speed)
 from naspeed import httpd  # noqa: E402
 from naspeed.httpd import Request  # noqa: E402
 from naspeed.providers import Context, ProviderError, build_registry  # noqa: E402
-from naspeed.store import Store  # noqa: E402
+from naspeed.providers.librespeed import LibreSpeed  # noqa: E402
+from naspeed.store import StorageError, Store  # noqa: E402
 
 SESSION = {"X-Csrf-Token": "tok123", "Cookie": "TMSESSNAME=sess-1; X-Csrf-Token=tok123;"}
 
@@ -58,6 +59,7 @@ class FakeRunner:
 
     def __init__(self):
         self.started = []
+        self.compared = []
         self.stopped = 0
         self.busy = False
 
@@ -67,13 +69,22 @@ class FakeRunner:
     def snapshot(self):
         return {"status": "running"} if self.busy else None
 
-    def start(self, provider_id, server_id="", options=None, watched=False):
+    def start(self, provider_id, server_id="", options=None, watched=False, trigger="manual"):
         if self.busy:
             raise TestError("busy")
         self.started.append((provider_id, server_id, options))
         self.watched = watched
+        self.trigger = trigger
         self.busy = True
         return {"status": "running", "provider": {"id": provider_id}}
+
+    def start_compare(self, provider_ids, options=None, watched=False):
+        if self.busy:
+            raise TestError("busy")
+        self.compared.append((list(provider_ids), options))
+        self.watched = watched
+        self.busy = True
+        return {"status": "running", "compare": {"providers": [{"id": pid} for pid in provider_ids]}}
 
     def stop(self):
         self.stopped += 1
@@ -100,10 +111,11 @@ class AppCase(unittest.TestCase):
 
     def call(self, method, path, body=None, headers=SESSION, **kwargs):
         response = self.app.handle(make_request(method, path, headers, body, **kwargs))
+        raw_body = b"".join(response.body) if isinstance(response.body, (list, tuple)) else response.body
         try:
-            payload = json.loads(response.body.decode("utf-8"))
+            payload = json.loads(raw_body.decode("utf-8"))
         except ValueError:
-            payload = response.body
+            payload = raw_body
         return response.status, payload, response
 
 
@@ -855,7 +867,13 @@ class CommandLineTests(unittest.TestCase):
         code, _output, runner = self.run_test_command("--provider", "mlab", "--accept-notice")
         self.assertEqual(code, 1)
         runner.return_value.start.assert_called_once_with(
-            "mlab", "", {"duration": "standard", "connections": "auto", "ip_version": "auto"})
+            "mlab", "", {"mode": "full", "duration": "standard", "connections": "auto", "ip_version": "auto"})
+
+    def test_cli_mode_flag_forwards_partial_modes(self):
+        for mode in ("download", "ping"):
+            with self.subTest(mode=mode):
+                _code, _output, runner = self.run_test_command("--provider", "cloudflare", "--mode", mode)
+                self.assertEqual(runner.return_value.start.call_args[0][2]["mode"], mode)
 
     def test_providers_without_a_notice_need_no_flag(self):
         for provider in ("cloudflare", "ookla", "librespeed"):
@@ -956,6 +974,865 @@ class VersionTests(unittest.TestCase):
         badges = re.findall(r"img\.shields\.io/badge/version-([^-?]+)-", readme)
         self.assertEqual(badges, [__version__ + ("%20beta" if BETA else "")])
         self.assertIn("The current version is **%s**" % __version__, readme)
+
+
+class TcpInfoAndBloatTests(unittest.TestCase):
+    def test_tcpinfo_parse_merge_and_window_summary(self):
+        import struct
+
+        def pack_sample(rtt_us, rttvar_us, retrans, bytes_acked, bytes_recv, segs_out, segs_in, min_rtt_us):
+            vals_i = [0] * 24
+            vals_i[15] = rtt_us
+            vals_i[16] = rttvar_us
+            vals_i[23] = retrans
+            return struct.pack("=8B24I4Q4I", *([0] * 8 + vals_i + [0, 0, bytes_acked, bytes_recv, segs_out, segs_in, 0, min_rtt_us]))
+
+        s1 = tcpinfo.parse(pack_sample(12000, 1500, 1, 1000, 500, 20, 10, 9000))
+        s2 = tcpinfo.parse(pack_sample(16000, 2000, 3, 2500, 1100, 50, 20, 11000))
+        self.assertEqual((s1["rtt_ms"], s1["retrans"], s1["bytes_acked"], s1["min_rtt_ms"]), (12.0, 1, 1000, 9.0))
+        merged = tcpinfo.merge([s1, s2])
+        self.assertEqual((merged["retrans"], merged["bytes_acked"], merged["segs_out"], merged["min_rtt_ms"]), (4, 3500, 70, 9.0))
+        self.assertEqual(merged["rtt_ms"], 14.0)
+        summary = tcpinfo.window_summary(s1, merged)
+        self.assertEqual((summary["retrans"], summary["segs_out"], summary["bytes_acked"]), (3, 50, 2500))
+        self.assertEqual(summary["retrans_pct"], 6.0)
+        self.assertIsNone(tcpinfo.parse(b"short"))
+
+    @unittest.skipUnless(tcpinfo.SUPPORTED, "Linux TCP_INFO required")
+    def test_real_linux_socket_tcp_info(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        cli = socket.create_connection(("127.0.0.1", srv.getsockname()[1]))
+        conn, _ = srv.accept()
+        try:
+            cli.sendall(b"hello" * 2048)
+            conn.recv(65536)
+            snap = tcpinfo.read_socket(cli)
+            self.assertIsNotNone(snap)
+            self.assertIn("retrans", snap)
+            self.assertGreater(snap["segs_out"], 0)
+        finally:
+            conn.close()
+            cli.close()
+            srv.close()
+
+    def test_latency_p95_and_bufferbloat_grades(self):
+        s = latency.summarize([10.0, 20.0, 30.0, 40.0, 100.0])
+        self.assertEqual(s["latency"], 30.0)
+        self.assertEqual(s["p95"], 88.0)
+        for idle, down, up, expected in (
+            (10.0, 13.0, 14.0, "A+"),
+            (10.0, 35.0, None, "A"),
+            (10.0, 25.0, 65.0, "B"),
+            (10.0, 180.0, 50.0, "C"),
+            (10.0, 350.0, 100.0, "D"),
+            (10.0, 500.0, 20.0, "F"),
+        ):
+            out = latency.bufferbloat_grade(idle, down, up)
+            self.assertEqual(out["grade"], expected)
+        self.assertIsNone(latency.bufferbloat_grade(10.0, None, None))
+
+
+class CustomLibreSpeedAndCompareTests(AppCase):
+    def test_custom_servers_and_test_mode_validation(self):
+        status, data, _ = self.call("POST", "/api/settings", {
+            "test_mode": "download",
+            "custom_librespeed_servers": [
+                {"name": "My NAS", "server": "https://speed.lan:8443/app", "dlURL": "dl.php"}
+            ],
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(data["test_mode"], "download")
+        custom = data["custom_librespeed_servers"]
+        self.assertEqual(len(custom), 1)
+        self.assertTrue(custom[0]["id"].startswith("custom:"))
+        self.assertEqual(custom[0]["dlURL"], "dl.php")
+
+        for bad in (
+            [{"name": "", "server": "https://ok.lan"}],
+            [{"name": "Creds", "server": "https://user:pass@bad.lan"}],
+            [{"name": "BadPath", "server": "https://ok.lan", "dlURL": "https://evil.invalid/dl"}],
+        ):
+            status, payload, _ = self.call("POST", "/api/settings", {"custom_librespeed_servers": bad})
+            self.assertEqual((status, payload["error"]), (400, "invalid_custom_server"))
+
+    def test_librespeed_uses_custom_servers_offline_without_public_catalogue(self):
+        provider = LibreSpeed()
+        endpoint = netutil.Endpoint("https", "speed.lan", 8443, "192.0.2.10", socket.AF_INET)
+
+        def fake_rank(servers, _targets, _fam):
+            for srv in servers:
+                srv["latency_ms"] = 2.5
+            return servers, {srv["id"]: endpoint for srv in servers}
+
+        ctx = Context(settings={"custom_librespeed_servers": [{
+            "id": "custom:lab1", "name": "Lab", "server": "https://speed.lan:8443",
+            "dlURL": "garbage.php", "ulURL": "empty.php", "getIpURL": "getIP.php",
+        }]})
+        with mock.patch("naspeed.providers.librespeed.rank_servers", side_effect=fake_rank), \
+                mock.patch.object(provider, "_catalogue", side_effect=ProviderError("provider_unavailable", "offline")), \
+                mock.patch.object(provider, "_client", return_value={"ip": "192.0.2.1"}):
+            listed = provider.list_servers(ctx)
+            self.assertEqual(len(listed), 1)
+            self.assertTrue(listed[0]["custom"])
+            session = provider.open(ctx, "custom:lab1")
+            self.assertEqual(session.endpoint, endpoint)
+            self.assertIn("/garbage.php?", session.download_path)
+
+    def test_compare_start_validation_and_mlab_notice(self):
+        status, data, _ = self.call("POST", "/api/compare/start", {"providers": ["ookla"]})
+        self.assertEqual((status, data["error"]), (400, "bad_request"))
+
+        status, data, _ = self.call("POST", "/api/compare/start", {"providers": ["cloudflare", "mlab"]})
+        self.assertEqual((status, data["error"]), (412, "notice_required"))
+
+        status, data, _ = self.call("POST", "/api/compare/start", {
+            "providers": ["ookla", "cloudflare", "ookla", "librespeed"]})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["running"])
+        self.assertEqual(self.runner.compared[0][0], ["ookla", "cloudflare", "librespeed"])
+
+
+class NetInfoAndSourceIpTests(AppCase):
+    def test_source_ip_validation_and_family_resolution(self):
+        self.assertEqual(netinfo.validate_source_ip(""), ("", 0, None))
+        self.assertEqual(netinfo.validate_source_ip("192.168.1.20"), ("192.168.1.20", socket.AF_INET, None))
+        self.assertEqual(netinfo.validate_source_ip("2001:db8::5"), ("2001:db8::5", socket.AF_INET6, None))
+        for bad in ("not-an-ip", "127.0.0.1", "::1", "0.0.0.0", "fe80::1", "224.0.0.1"):
+            ip_val, _fam, err = netinfo.validate_source_ip(bad)
+            self.assertIsNone(ip_val)
+            self.assertIsNotNone(err)
+
+        self.assertEqual(netutil.effective_ip_version("auto", "192.168.1.20"), "4")
+        self.assertEqual(netutil.effective_ip_version("auto", "2001:db8::5"), "6")
+        with self.assertRaises(netutil.NetError) as caught:
+            netutil.effective_ip_version("6", "192.168.1.20")
+        self.assertEqual(caught.exception.code, "source_ip_family")
+
+    def test_sysfs_proc_diagnostics_and_warnings(self):
+        with tempfile.TemporaryDirectory() as root:
+            sys_net = os.path.join(root, "sys_net")
+            for name, props in (
+                ("lo", {"operstate": "unknown", "mtu": "65536"}),
+                ("eth0", {"operstate": "up", "carrier": "1", "speed": "100", "duplex": "full", "mtu": "1500"}),
+                ("eth1", {"operstate": "up", "carrier": "1", "speed": "1000", "duplex": "half", "mtu": "9000"}),
+            ):
+                os.makedirs(os.path.join(sys_net, name))
+                for key, val in props.items():
+                    with open(os.path.join(sys_net, name, key), "w", encoding="ascii") as fh:
+                        fh.write(val + "\n")
+
+            proc_route = os.path.join(root, "route")
+            with open(proc_route, "w", encoding="ascii") as fh:
+                fh.write("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n")
+                fh.write("eth0\t00000000\t0101A8C0\t0003\t0\t0\t10\t00000000\t0\t0\t0\n")
+
+            proc_dev = os.path.join(root, "dev")
+            dev_tpl = (
+                "Inter-|   Receive |  Transmit\n"
+                " face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n"
+                "  eth0: 1000 10 %d %d 0 0 0 0 2000 20 0 0 0 0 0 0\n"
+                "  eth1: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n"
+            )
+            with open(proc_dev, "w", encoding="ascii") as fh:
+                fh.write(dev_tpl % (1, 0))
+
+            addrs = {"eth0": ["192.168.1.50", "127.0.0.1", "fe80::1"], "eth1": ["10.0.0.2"]}
+            ifaces = netinfo.list_interfaces(sys_net=sys_net, proc_route=proc_route,
+                                             proc_net_dev=proc_dev, addrs=addrs)
+            self.assertEqual([i["name"] for i in ifaces], ["eth0", "eth1"])
+            self.assertTrue(ifaces[0]["is_default"])
+            self.assertEqual(ifaces[0]["ipv4"], ["192.168.1.50"])
+            self.assertEqual(ifaces[0]["ipv6"], [])
+            self.assertEqual(ifaces[0]["warnings"], ["nic_100m"])
+            self.assertEqual(ifaces[1]["warnings"], ["nic_half_duplex"])
+
+            picked = netinfo.find_interface("10.0.0.2", interfaces=ifaces)
+            self.assertEqual(picked["name"], "eth1")
+
+            start_ctr = netinfo.snapshot_counters("eth0", proc_net_dev=proc_dev)
+            with open(proc_dev, "w", encoding="ascii") as fh:
+                fh.write(dev_tpl % (3, 1))
+            end_ctr = netinfo.snapshot_counters("eth0", proc_net_dev=proc_dev)
+            summary = netinfo.summarize_test(ifaces[0], start_ctr, end_ctr, down_mbps=94.0, up_mbps=80.0,
+                                             source_ip="192.168.1.50")
+            self.assertEqual((summary["errors_delta"], summary["dropped_delta"]), (2, 1))
+            self.assertEqual(summary["source_ip"], "192.168.1.50")
+            self.assertEqual(set(summary["warnings"]), {"nic_100m", "nic_link_cap", "nic_errors"})
+
+    def test_network_api_and_cli_source_ip(self):
+        fake_ifaces = [{"name": "eth0", "operstate": "up", "speed_mbps": 2500, "duplex": "full",
+                        "mtu": 1500, "is_default": True, "ipv4": ["192.168.1.50"], "ipv6": [],
+                        "counters": {"rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0},
+                        "warnings": []}]
+        with mock.patch("naspeed.engine.netinfo.list_interfaces", return_value=fake_ifaces):
+            status, data, _ = self.call("GET", "/api/network")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["interfaces"], fake_ifaces)
+
+        status, err, _ = self.call("POST", "/api/settings", {"source_ip": "127.0.0.1"})
+        self.assertEqual((status, err["error"]), (400, "invalid_source_ip"))
+        status, ok, _ = self.call("POST", "/api/settings", {"source_ip": "192.168.1.50"})
+        self.assertEqual((status, ok["source_ip"]), (200, "192.168.1.50"))
+
+        parser = build_parser()
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(cli.run("test", Config(), parser.parse_args(["test", "--source-ip", "127.0.0.1"])), 2)
+            self.assertEqual(cli.run("test", Config(), parser.parse_args(["test", "--source-ip", "192.0.2.5", "--ip-version", "6"])), 2)
+
+        fake_runner = FakeRunner()
+        fake_runner.snapshot = lambda: {"status": "done", "phase": "done", "result": {
+            "ping": {"latency": 5, "p95": 6, "low": 4, "high": 7, "jitter": 0.5},
+            "download": {"mbps": 900, "peak_mbps": 950, "streams": 4, "measured_bytes": 1e6,
+                         "seconds": 1.0, "latency": 8, "errors": 0},
+            "upload": None,
+            "nic": {"name": "eth0", "speed_mbps": 2500, "duplex": "full", "warnings": []},
+            "sla": {"status": "ok", "breaches": []},
+        }}
+        args = parser.parse_args(["test", "--provider", "cloudflare", "--source-ip", "192.0.2.5", "--json"])
+        with mock.patch("naspeed.cli.TestRunner", return_value=fake_runner), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(cli.run("test", Config(), args), 0)
+        self.assertEqual(fake_runner.started[0][2]["source_ip"], "192.0.2.5")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux netinfo required")
+    def test_real_linux_list_interfaces(self):
+        ifaces = netinfo.list_interfaces()
+        self.assertIsInstance(ifaces, list)
+        for iface in ifaces:
+            for key in ("name", "operstate", "ipv4", "ipv6", "counters", "warnings"):
+                self.assertIn(key, iface)
+
+
+class SlaAndWebhookTests(AppCase):
+    def test_sla_evaluation_and_partial_mode(self):
+        settings = {"sla_download_mbps": 1000, "sla_upload_mbps": 500, "sla_max_ping_ms": 20, "sla_warn_pct": 80}
+        res_ok = {"download": {"mbps": 850.0}, "upload": {"mbps": 450.0}, "ping": {"latency": 12.0}}
+        out_ok = sla.evaluate(res_ok, settings)
+        self.assertEqual((out_ok["status"], out_ok["download_pct"], out_ok["upload_pct"], out_ok["breaches"]),
+                         ("ok", 85.0, 90.0, []))
+
+        res_bad = {"download": {"mbps": 750.0}, "upload": {"mbps": 420.0}, "ping": {"latency": 35.0}}
+        out_bad = sla.evaluate(res_bad, settings)
+        self.assertEqual((out_bad["status"], out_bad["breaches"]), ("below", ["download", "ping"]))
+
+        # Partial ping-only test without latency SLA must not trigger a false breach.
+        self.assertIsNone(sla.evaluate({"download": None, "upload": None, "ping": {"latency": 12.0}},
+                                       {"sla_download_mbps": 1000, "sla_upload_mbps": 500, "sla_max_ping_ms": 0}))
+
+    def test_webhook_validation_masking_and_formats(self):
+        self.assertEqual(sla.validate_webhook_url(""), ("", None))
+        cleaned, err = sla.validate_webhook_url("http://192.168.1.20:8123/api/webhook/secret")
+        self.assertEqual((cleaned, err), ("http://192.168.1.20:8123/api/webhook/secret", None))
+        self.assertEqual(sla.mask_url("https://hooks.example.com/services/secret?tok=1"),
+                         "https://hooks.example.com/...")
+        for bad in ("http://localhost/hook", "http://127.0.0.1:8080/h", "https://u:p@example.com/h", "ftp://example.com/h"):
+            url_val, err_msg = sla.validate_webhook_url(bad)
+            self.assertIsNone(url_val)
+            self.assertIsNotNone(err_msg)
+
+        sample_res = {"ts": 100, "provider": "cloudflare", "provider_name": "Cloudflare",
+                      "download": {"mbps": 700, "bytes": 1000}, "upload": {"mbps": 400, "bytes": 500},
+                      "ping": {"latency": 15}, "sla": {"status": "below", "breaches": ["download"]}}
+        for fmt in ("generic", "discord", "slack", "ntfy", "gotify", "telegram"):
+            body, headers = sla.format_payload(sample_res, fmt, event="result")
+            self.assertTrue(len(body) > 0)
+            if fmt == "generic":
+                self.assertEqual(json.loads(body.decode("utf-8"))["event"], "result")
+            elif fmt == "discord":
+                self.assertIn("content", json.loads(body.decode("utf-8")))
+            elif fmt == "slack":
+                self.assertIn("text", json.loads(body.decode("utf-8")))
+            elif fmt == "ntfy":
+                self.assertEqual(headers["Priority"], "high")
+            elif fmt == "gotify":
+                parsed = json.loads(body.decode("utf-8"))
+                self.assertTrue("title" in parsed and "message" in parsed and parsed["priority"] >= 5)
+            elif fmt == "telegram":
+                parsed = json.loads(body.decode("utf-8"))
+                self.assertTrue("text" in parsed and parsed["disable_web_page_preview"] is True)
+                status_cfg, cfg_res, _ = self.call("POST", "/api/settings", {"webhook_format": "telegram"})
+                self.assertEqual((status_cfg, cfg_res["webhook_format"]), (200, "telegram"))
+
+    def test_webhook_live_delivery_and_redirect_rejection(self):
+        received = []
+
+        class HookHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "/ok")
+                    self.end_headers()
+                    return
+                received.append((self.path, body.decode("utf-8")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), HookHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            body, hdrs = sla.format_payload({}, "generic", event="test")
+            ok_res = sla.send_webhook("http://127.0.0.1:%d/ok" % port, body, hdrs, allow_loopback=True)
+            self.assertEqual((ok_res["ok"], ok_res["status"]), (True, 200))
+            redir_res = sla.send_webhook("http://127.0.0.1:%d/redir" % port, body, hdrs, allow_loopback=True)
+            self.assertEqual((redir_res["ok"], redir_res["status"]), (False, 302))
+            self.assertEqual(len(received), 1)
+            self.assertEqual(json.loads(received[0][1])["event"], "test")
+        finally:
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+
+        status, bad, _ = self.call("POST", "/api/webhook/test", {"webhook_url": "http://127.0.0.1/hook"})
+        self.assertEqual((status, bad["error"]), (400, "invalid_webhook_url"))
+        with mock.patch("naspeed.engine.sla.send_webhook", return_value={"ok": True, "status": 204, "error": ""}) as send_mock:
+            status, sent, _ = self.call("POST", "/api/webhook/test", {
+                "webhook_url": "https://hooks.example.com/123", "webhook_format": "discord"
+            })
+        self.assertEqual((status, sent["ok"], sent["status"]), (200, True, 204))
+        send_mock.assert_called_once()
+
+
+class SchedulerTests(AppCase):
+    def test_is_nas_busy_cpu_net_and_idle(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stat1 = os.path.join(folder, "s1")
+            stat2 = os.path.join(folder, "s2")
+            dev1 = os.path.join(folder, "d1")
+            dev2 = os.path.join(folder, "d2")
+            with open(stat1, "w", encoding="ascii") as fh:
+                fh.write("cpu  100 0 0 900 0 0 0 0 0 0\n")
+            with open(stat2, "w", encoding="ascii") as fh:
+                fh.write("cpu  190 0 0 910 0 0 0 0 0 0\n")
+            with open(dev1, "w", encoding="ascii") as fh:
+                fh.write("Inter-|\n face |\n  eth0: 1000 1 0 0 0 0 0 0 1000 1 0 0 0 0 0 0\n")
+            with open(dev2, "w", encoding="ascii") as fh:
+                fh.write("Inter-|\n face |\n  eth0: 2001000 100 0 0 0 0 0 0 1000 1 0 0 0 0 0 0\n")
+            c1 = cpu.sample(stat1, [])
+            c2 = cpu.sample(stat2, [])
+            c2.time = c1.time + 1.0
+            n1 = netinfo.read_dev_counters(dev1)
+            n2 = netinfo.read_dev_counters(dev2)
+            n_idle = dict(n1)
+
+        with mock.patch("naspeed.engine.cpu.sample", side_effect=[c1, c2]), \
+                mock.patch("naspeed.engine.netinfo.read_dev_counters", side_effect=[n1, n_idle]):
+            self.assertEqual(scheduler.is_nas_busy(sample_seconds=0), (True, "cpu_busy"))
+
+        c_idle2 = cpu.Sample({"cpu": (c1.cpus["cpu"][0] + 1, c1.cpus["cpu"][1] + 100)}, None)
+        c_idle2.time = c1.time + 1.0
+        with mock.patch("naspeed.engine.cpu.sample", side_effect=[c1, c_idle2]), \
+                mock.patch("naspeed.engine.netinfo.read_dev_counters", side_effect=[n1, n2]):
+            self.assertEqual(scheduler.is_nas_busy(sample_seconds=0), (True, "net_busy"))
+
+        with mock.patch("naspeed.engine.cpu.sample", side_effect=[c1, c_idle2]), \
+                mock.patch("naspeed.engine.netinfo.read_dev_counters", side_effect=[n1, n_idle]):
+            self.assertEqual(scheduler.is_nas_busy(sample_seconds=0), (False, ""))
+
+    def test_scheduler_guards_budget_notice_busy_and_launch(self):
+        # API blocks enabling schedule on unaccepted M-Lab notice.
+        status, err, _ = self.call("POST", "/api/settings", {
+            "schedule_enabled": True, "schedule_provider": "mlab"
+        })
+        self.assertEqual((status, err["error"], err["notice"]), (412, "notice_required", "mlab_privacy"))
+
+        now_val = [1_700_000_000.0]
+        busy_val = [(False, "")]
+        sched = scheduler.Scheduler(
+            self.cfg, self.store, self.runner, self.app.registry,
+            busy_check=lambda: busy_val[0], now_fn=lambda: now_val[0],
+        )
+        self.app.scheduler = sched
+        self.assertEqual(sched.run_once(), "disabled")
+
+        status, _, _ = self.call("POST", "/api/settings", {
+            "schedule_enabled": True, "schedule_provider": "cloudflare",
+            "schedule_interval_hours": 1, "schedule_monthly_budget_gb": 1,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(sched.run_once(), "waiting")
+
+        # Advance past grace period while NAS busy -> defer.
+        now_val[0] += scheduler.INITIAL_GRACE + 1
+        busy_val[0] = (True, "cpu_busy")
+        self.assertEqual(sched.run_once(), "deferred")
+        self.assertEqual((sched.status()["last_status"], sched.status()["last_reason"]), ("deferred", "cpu_busy"))
+
+        # Running test -> defer.
+        busy_val[0] = (False, "")
+        self.runner.busy = True
+        now_val[0] += scheduler.DEFER_SECONDS + 1
+        self.assertEqual(sched.run_once(), "deferred")
+        self.assertEqual(sched.status()["last_reason"], "test_running")
+        self.runner.busy = False
+
+        # Exceeded monthly budget -> skip.
+        self.store.add_result({"id": "b1", "ts": int(now_val[0]), "download": {"bytes": 1_500_000_000}})
+        now_val[0] += scheduler.DEFER_SECONDS + 1
+        self.assertEqual(sched.run_once(), "skipped")
+        self.assertEqual(sched.status()["last_reason"], "budget_exceeded")
+
+        # Increase budget + bind specific schedule_server -> launches test with server_id.
+        status_srv, updated_cfg, _ = self.call("POST", "/api/settings", {
+            "schedule_monthly_budget_gb": 100, "schedule_server": "12345"
+        })
+        self.assertEqual((status_srv, updated_cfg["schedule_server"]), (200, "12345"))
+        now_val[0] += scheduler.INITIAL_GRACE + 1
+        self.assertEqual(sched.run_once(), "started")
+        self.assertFalse(self.runner.watched)
+        self.assertEqual(self.runner.trigger, "scheduled")
+        self.assertEqual(self.runner.started[-1][0], "cloudflare")
+        self.assertEqual(self.runner.started[-1][1], "12345")
+        status, info, _ = self.call("GET", "/api/schedule")
+        self.assertEqual((status, info["enabled"], info["last_status"]), (200, True, "started"))
+
+
+class LanEndpointsTests(AppCase):
+    def test_lan_ping_down_up_and_pre_body_auth(self):
+        status, _, _ = self.call("GET", "/api/lan/ping", headers={})
+        self.assertEqual(status, 401)
+        status, ping, _ = self.call("GET", "/api/lan/ping")
+        self.assertEqual(status, 200)
+        self.assertTrue(ping["ok"] and isinstance(ping["ts"], (int, float)))
+
+        status, _, resp = self.call("GET", "/api/lan/down", query={"size": "65536"})
+        self.assertEqual(status, 200)
+        self.assertEqual(resp.content_type, "application/octet-stream")
+        self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(resp.headers.get("Content-Encoding"), "identity")
+        total_bytes = sum(len(c) for c in resp.body) if isinstance(resp.body, (list, tuple)) else len(resp.body)
+        self.assertEqual(total_bytes, 65536)
+
+        for bad_size in ("10", "99999999", "abc"):
+            st, err, _ = self.call("GET", "/api/lan/down", query={"size": bad_size})
+            self.assertEqual((st, err["error"]), (400, "bad_request"))
+
+        pre_denied = self.app.check_pre_body("POST", "/api/lan/up", email.message.Message(), "unix", "")
+        self.assertIsNotNone(pre_denied)
+        self.assertEqual(pre_denied.status, 401)
+
+        server = httpd.tcp_server("127.0.0.1", 0, self.app, max_workers=4)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                conn.request("GET", "/api/lan/down?size=65536", headers=SESSION)
+                down_res = conn.getresponse()
+                down_body = down_res.read()
+                self.assertEqual((down_res.status, len(down_body)), (200, 65536))
+                self.assertEqual(down_res.getheader("Cache-Control"), "no-store")
+
+                payload = b"z" * (4 * 1024 * 1024)
+                up_headers = {**SESSION, "X-Requested-With": "NASpeed", "Content-Type": "application/octet-stream"}
+                conn.request("POST", "/api/lan/up", body=payload, headers=up_headers)
+                up_res = conn.getresponse()
+                up_json = json.loads(up_res.read().decode("utf-8"))
+                self.assertEqual((up_res.status, up_json["ok"], up_json["bytes"]), (200, True, len(payload)))
+            finally:
+                conn.close()
+
+            # Oversized upload rejected cleanly with 413 without buffering full body.
+            def recv_all(s):
+                chunks = []
+                while True:
+                    part = s.recv(4096)
+                    if not part:
+                        break
+                    chunks.append(part)
+                return b"".join(chunks)
+
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                req = (
+                    "POST /api/lan/up HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    "X-Requested-With: NASpeed\r\n"
+                    "X-Csrf-Token: tok123\r\nCookie: %s\r\n"
+                    "Content-Length: 17000000\r\n\r\n" % SESSION["Cookie"]
+                ).encode("ascii")
+                sock.sendall(req)
+                raw = recv_all(sock)
+                self.assertIn(b"413", raw.splitlines()[0])
+                self.assertIn(b"body_too_large", raw)
+
+            # Missing CSRF header on TCP POST rejected at check_pre_body with 403 before reading body.
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                req = (
+                    "POST /api/lan/up HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    "Content-Length: 4194304\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(req)
+                raw = recv_all(sock)
+                self.assertIn(b"403", raw.splitlines()[0])
+        finally:
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+
+
+class HistoryNotesAndImportTests(AppCase):
+    def test_history_note_persistence_validation_and_limits(self):
+        self.store.add_result({
+            "id": "n1", "ts": 1000, "provider": "cloudflare", "provider_name": "Cloudflare",
+            "download": {"mbps": 500}, "upload": {"mbps": 300}, "ping": {"latency": 10},
+        })
+        long_note = "  " + ("x" * 200) + "\r\nline2  "
+        status, res, _ = self.call("POST", "/api/history/note", {"id": "n1", "note": long_note})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(res["item"]["note"]), 140)
+        self.assertNotIn("\n", res["item"]["note"])
+
+        st, summary, _ = self.call("GET", "/api/history", query={"summary": "1"})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(summary["items"][0]["note"]), 140)
+
+        st, cleared, _ = self.call("POST", "/api/history/note", {"id": "n1", "note": "   "})
+        self.assertEqual(st, 200)
+        self.assertNotIn("note", cleared["item"])
+
+        self.assertEqual(self.call("POST", "/api/history/note", {"id": "missing", "note": "hi"})[0], 404)
+        self.assertEqual(self.call("POST", "/api/history/note", {"id": "n1", "note": 123})[0], 400)
+
+    def test_history_import_merge_replace_and_large_tcp_backup(self):
+        self.store.add_result({"id": "orig", "ts": 100, "provider": "cloudflare", "download": {"mbps": 100}})
+        imported_items = [
+            {"id": "orig", "ts": 999, "provider": "ookla", "download": {"mbps": 999}},
+            {"id": "imp1", "ts": 200, "provider": "librespeed", "download": {"mbps": 250}, "note": "migrated"},
+            "bad-entry",
+        ]
+        st, merged, _ = self.call("POST", "/api/history/import", {"items": imported_items, "mode": "merge"})
+        self.assertEqual((st, merged["imported"], merged["total"]), (200, 1, 2))
+        _, hist_after, _ = self.call("GET", "/api/history", query={"summary": "1"})
+        ids = [item["id"] for item in hist_after["items"]]
+        self.assertEqual(ids, ["imp1", "orig"])
+
+        self.assertEqual(self.call("POST", "/api/history/import", {"items": [], "mode": "bogus"})[0], 400)
+
+        st, replaced, _ = self.call("POST", "/api/history/import", {
+            "items": [{"id": "rep1", "ts": 500, "provider": "cloudflare", "download": {"mbps": 888}}],
+            "mode": "replace",
+        })
+        self.assertEqual((st, replaced["imported"], replaced["total"]), (200, 1, 1))
+
+        # Large >75 KiB backup accepted via /api/history/import over real TCP server.
+        big_items = [
+            {"id": "bulk_%d" % i, "ts": 1000 + i, "provider": "cloudflare",
+             "download": {"mbps": 500, "bytes": 1000}, "note": "b" * 120,
+             "server": {"name": "Edge " + ("S" * 180)}}
+            for i in range(250)
+        ]
+        raw_json = json.dumps({"items": big_items, "mode": "merge"}).encode("utf-8")
+        self.assertGreater(len(raw_json), 75_000)
+
+        server = httpd.tcp_server("127.0.0.1", 0, self.app, max_workers=4)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                conn.request("POST", "/api/history/import", body=raw_json,
+                             headers={**SESSION, "X-Requested-With": "NASpeed", "Content-Type": "application/json"})
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual((resp.status, data["imported"], data["total"]), (200, 250, 251))
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+
+
+class OptimizationAndRaceTests(AppCase):
+    def test_librespeed_open_preserves_source_ip_on_endpoint(self):
+        provider = LibreSpeed()
+        src = "192.0.2.55"
+        ctx = Context(ip_version="4", source_ip=src, settings={
+            "custom_librespeed_servers": [{
+                "id": "custom:lab", "name": "Lab", "server": "https://speed.lan:8443",
+                "dlURL": "dl.php", "ulURL": "ul.php", "getIpURL": "ip.php",
+            }],
+        })
+        pinned = netutil.Endpoint("https", "speed.lan", 8443, "192.0.2.10", socket.AF_INET, src)
+
+        def fake_rank(servers, _targets, _fam, source_ip=""):
+            self.assertEqual(source_ip, src)
+            for srv in servers:
+                srv["latency_ms"] = 1.5
+            return servers, {srv["id"]: pinned for srv in servers}
+
+        with mock.patch("naspeed.providers.librespeed.rank_servers", side_effect=fake_rank), \
+                mock.patch("naspeed.engine.netutil.pin_endpoint", side_effect=AssertionError("unexpected re-pin")), \
+                mock.patch.object(provider, "_client", return_value={"ip": src}):
+            session = provider.open(ctx, "custom:lab")
+        self.assertEqual(session.endpoint.source_ip, src)
+
+        # If cached endpoint lacked source_ip or family differed, ensure_family passes source_ip.
+        unpinned_src = netutil.Endpoint("https", "speed.lan", 8443, "192.0.2.10", socket.AF_INET, "")
+        with mock.patch("naspeed.engine.netutil.pin_endpoint", return_value=pinned) as repin_mock, \
+                mock.patch.object(provider, "_custom_catalogue", return_value=(
+                    [{"id": "custom:lab", "name": "Lab", "host": "speed.lan", "latency_ms": 1.5}],
+                    {"custom:lab": unpinned_src},
+                    {"custom:lab": {"dl": "https://speed.lan:8443/dl.php", "ul": "https://speed.lan:8443/ul.php", "ip": ""}},
+                )), \
+                mock.patch.object(provider, "_client", return_value={}):
+            session2 = provider.open(ctx, "custom:lab")
+        repin_mock.assert_called_once()
+        self.assertEqual(repin_mock.call_args.kwargs.get("source_ip"), src)
+        self.assertEqual(session2.endpoint.source_ip, src)
+
+    def test_note_updates_revision_and_monthly_cache_stays_consistent(self):
+        now_ts = int(time.time())
+        lt = time.localtime(now_ts)
+        ym = (lt.tm_year, lt.tm_mon)
+        self.store.add_result({
+            "id": "m1", "ts": now_ts, "provider": "cloudflare",
+            "download": {"mbps": 500, "bytes": 1_200_000},
+            "upload": {"mbps": 200, "bytes": 800_000},
+        })
+        self.assertEqual(self.store.monthly_bytes(ym), 2_000_000)
+        self.assertEqual(self.store.monthly_bytes(ym), 2_000_000)
+
+        rev_before = self.call("GET", "/api/history", query={"summary": "1"})[1]["revision"]
+        status, note_res, _ = self.call("POST", "/api/history/note", {"id": "m1", "note": "ñóté 1"})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(note_res["revision"], rev_before)
+        self.assertEqual(self.call("GET", "/api/history", query={"summary": "1"})[1]["revision"], note_res["revision"])
+
+        self.store.add_result({
+            "id": "m2", "ts": now_ts, "provider": "cloudflare",
+            "download": {"mbps": 500, "bytes": 500_000},
+        })
+        self.assertEqual(self.store.monthly_bytes(ym), 2_500_000)
+        self.assertTrue(self.store.delete_result("m1"))
+        self.assertEqual(self.store.monthly_bytes(ym), 500_000)
+        self.assertTrue(self.store.clear_history())
+        self.assertEqual(self.store.monthly_bytes(ym), 0)
+
+    def test_scheduler_disable_during_busy_check_and_loop_wakeup(self):
+        now_val = [1_700_000_000.0]
+        self.call("POST", "/api/settings", {
+            "schedule_enabled": True, "schedule_provider": "cloudflare", "schedule_interval_hours": 1
+        })
+
+        def disable_during_check():
+            self.call("POST", "/api/settings", {"schedule_enabled": False})
+            sched.notify_settings_changed()
+            return False, ""
+
+        sched = scheduler.Scheduler(
+            self.cfg, self.store, self.runner, self.app.registry,
+            busy_check=disable_during_check, now_fn=lambda: now_val[0],
+        )
+        self.assertEqual(sched.run_once(), "waiting")
+        now_val[0] += scheduler.INITIAL_GRACE + 1
+        self.assertEqual(sched.run_once(), "disabled")
+        self.assertEqual(self.runner.started, [])
+        self.assertIsNone(sched.status()["next_run_ts"])
+
+        # notify_settings_changed() arriving mid-run_once must wake _loop immediately.
+        self.call("POST", "/api/settings", {"schedule_enabled": True, "schedule_provider": "cloudflare"})
+        now_val[0] += scheduler.INITIAL_GRACE + 5
+        tick_count = [0]
+        run_count = [0]
+        in_busy = threading.Event()
+        release_busy = threading.Event()
+        second_tick = threading.Event()
+
+        def slow_busy():
+            tick_count[0] += 1
+            if tick_count[0] == 1:
+                in_busy.set()
+                release_busy.wait(2.0)
+            return True, "cpu_busy"
+
+        sched2 = scheduler.Scheduler(
+            self.cfg, self.store, self.runner, self.app.registry,
+            tick_interval=10.0, busy_check=slow_busy, now_fn=lambda: now_val[0],
+        )
+        orig_run_once = sched2.run_once
+
+        def counted_run_once():
+            res = orig_run_once()
+            run_count[0] += 1
+            if run_count[0] >= 2:
+                second_tick.set()
+            return res
+
+        sched2.run_once = counted_run_once
+        with sched2._lock:
+            sched2._next_run_ts = int(now_val[0] - 1)
+        sched2.start()
+        try:
+            self.assertTrue(in_busy.wait(2.0))
+            sched2.notify_settings_changed()
+            release_busy.set()
+            self.assertTrue(second_tick.wait(2.0))
+        finally:
+            release_busy.set()
+            sched2.stop(timeout=2.0)
+
+    def test_runner_compare_recovers_if_get_settings_fails(self):
+        runner = TestRunner(self.cfg, self.store, self.app.registry)
+        real_get = self.store.get_settings
+        calls = [0]
+
+        def flaky_get():
+            calls[0] += 1
+            if calls[0] >= 2:
+                raise StorageError("disk failure")
+            return real_get()
+
+        with mock.patch.object(self.store, "get_settings", side_effect=flaky_get):
+            runner.start_compare(["cloudflare", "librespeed"])
+            deadline = time.monotonic() + 3.0
+            while runner.running() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        snap = runner.snapshot()
+        self.assertFalse(runner.running())
+        self.assertEqual(snap["status"], "error")
+        self.assertEqual(snap["error"]["code"], "internal_error")
+        self.assertTrue(snap["compare"]["done"])
+
+    def test_sla_webhook_single_resolve_and_bounded_dispatch(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        real_resolve = netutil.resolve
+        try:
+            body, hdrs = sla.format_payload({}, "generic", event="test")
+            with mock.patch("naspeed.engine.netutil.resolve",
+                            side_effect=lambda *a, **kw: real_resolve("127.0.0.1", port, "4")) as res_mock:
+                out = sla.send_webhook("http://hook.invalid:%d/post" % port, body, hdrs, allow_loopback=True)
+            self.assertEqual((out["ok"], out["status"]), (True, 200))
+            self.assertEqual(res_mock.call_count, 1)
+        finally:
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+
+        gate = threading.Event()
+        entered = threading.Event()
+        started_count = [0]
+        count_lock = threading.Lock()
+
+        def blocking_send(*_args, **_kwargs):
+            with count_lock:
+                started_count[0] += 1
+                if started_count[0] >= 4:
+                    entered.set()
+            gate.wait(2.0)
+            return {"ok": True, "status": 200, "error": ""}
+
+        settings = {"webhook_enabled": True, "webhook_url": "https://hooks.example.com/1", "webhook_on": "always"}
+        try:
+            with mock.patch("naspeed.engine.sla.send_webhook", side_effect=blocking_send):
+                threads = [sla.dispatch_async({}, settings, event="result") for _ in range(4)]
+                self.assertTrue(all(t is not None for t in threads))
+                self.assertTrue(entered.wait(2.0))
+                dropped = sla.dispatch_async({}, settings, event="result")
+                self.assertIsNone(dropped)
+                gate.set()
+                for th in threads:
+                    th.join(2.0)
+                sixth = sla.dispatch_async({}, settings, event="result")
+                self.assertIsNotNone(sixth)
+                sixth.join(2.0)
+        finally:
+            gate.set()
+
+    def test_lan_slots_enforced_around_http_transfer_lifecycle(self):
+        server = httpd.tcp_server("127.0.0.1", 0, self.app, max_workers=4)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        acquired = 0
+        try:
+            while self.app._lan_slots.acquire(blocking=False):
+                acquired += 1
+            self.assertEqual(acquired, 8)
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                # TCP auth/CSRF rejection runs before slot acquisition -> 403 rather than 503.
+                conn.request("POST", "/api/lan/up", body=b"test",
+                             headers={"Host": "127.0.0.1:%d" % port, "Content-Type": "application/octet-stream"})
+                r_unauth = conn.getresponse()
+                r_unauth.read()
+                self.assertEqual(r_unauth.status, 403)
+
+                # Unix socket auth check inside acquire_request_slot rejects before taking a slot -> 401.
+                msg = email.message.Message()
+                msg["Host"] = "localhost"
+                denied, rel = self.app.acquire_request_slot("GET", "/api/lan/down", msg, "unix", "")
+                self.assertIsNotNone(denied)
+                self.assertIsNone(rel)
+                self.assertEqual(denied.status, 401)
+
+                conn.request("GET", "/api/lan/down?size=65536", headers={"Host": "127.0.0.1:%d" % port})
+                r_busy = conn.getresponse()
+                err_body = json.loads(r_busy.read().decode("utf-8"))
+                self.assertEqual((r_busy.status, err_body["error"]), (503, "busy"))
+
+                # Free one slot -> download succeeds and returns the slot afterward.
+                self.app._lan_slots.release()
+                acquired -= 1
+                conn.request("GET", "/api/lan/down?size=65536", headers={"Host": "127.0.0.1:%d" % port})
+                r_ok = conn.getresponse()
+                payload = r_ok.read()
+                self.assertEqual((r_ok.status, len(payload)), (200, 65536))
+                self.assertTrue(self.app._lan_slots.acquire(timeout=2.0))
+                acquired += 1
+            finally:
+                conn.close()
+        finally:
+            while acquired > 0:
+                self.app._lan_slots.release()
+                acquired -= 1
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+
+    def test_netutil_openers_are_thread_safe_and_bounded(self):
+        orig_opener = netutil._opener
+        orig_bound = dict(netutil._bound_openers)
+        try:
+            netutil._opener = None
+            netutil._bound_openers.clear()
+            ctrl = netutil._control_opener()
+            self.assertIsNotNone(ctrl)
+            op1 = netutil._bound_opener("192.0.2.10")
+            op2 = netutil._bound_opener("192.0.2.10")
+            self.assertIs(op1, op2)
+            for idx in range(10):
+                netutil._bound_opener("192.0.2.%d" % (20 + idx))
+            self.assertLessEqual(len(netutil._bound_openers), 8)
+        finally:
+            netutil._opener = orig_opener
+            netutil._bound_openers.clear()
+            netutil._bound_openers.update(orig_bound)
 
 
 if __name__ == "__main__":

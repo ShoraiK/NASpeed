@@ -17,7 +17,7 @@ import threading
 import time
 
 from .. import log
-from . import transfer
+from . import tcpinfo, transfer
 
 logger = log.get("pool")
 
@@ -35,7 +35,9 @@ class _ProcessWorker:
         self.errors = 0
         self.last_error = ""
         self.info = {}
+        self.tcp = None
         self.done = False
+        self._reader = None
         env = dict(os.environ)
         env.update(cfg.launcher_env)
         kwargs = {}
@@ -45,12 +47,16 @@ class _ProcessWorker:
             cfg.launcher, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, env=env, close_fds=True, **kwargs
         )
-        payload = dict(spec)
-        payload["streams"] = streams
-        self.proc.stdin.write(json.dumps(payload).encode("utf-8") + b"\n")
-        self.proc.stdin.flush()
-        self._reader = threading.Thread(target=self._read, name="worker-reader", daemon=True)
-        self._reader.start()
+        try:
+            payload = dict(spec)
+            payload["streams"] = streams
+            self.proc.stdin.write(json.dumps(payload).encode("utf-8") + b"\n")
+            self.proc.stdin.flush()
+            self._reader = threading.Thread(target=self._read, name="worker-reader", daemon=True)
+            self._reader.start()
+        except BaseException:
+            self.kill()
+            raise
 
     def _read(self):
         try:
@@ -65,6 +71,11 @@ class _ProcessWorker:
                 elif tag == b"I ":
                     try:
                         self.info = json.loads(line[2:].decode("utf-8", "replace"))
+                    except ValueError:
+                        pass
+                elif tag == b"T ":
+                    try:
+                        self.tcp = json.loads(line[2:].decode("utf-8", "replace"))
                     except ValueError:
                         pass
                 elif tag == b"E ":
@@ -107,10 +118,10 @@ class _ProcessWorker:
         self.close()
 
     def close(self):
-        if self.proc.poll() is not None:
+        if self._reader is not None and self.proc.poll() is not None:
             # Drain the final counters and any late HTTP response before the
             # parent reads the outcome of this phase.
-            self._reader.join()
+            self._reader.join(2.0)
         for stream in (self.proc.stdout, self.proc.stdin):
             try:
                 if stream:
@@ -147,7 +158,11 @@ class _ThreadWorker:
 
     @property
     def info(self):
-        return dict(self._ctr.info)
+        return self._ctr.info_snapshot()[1]
+
+    @property
+    def tcp(self):
+        return self._ctr.tcp_snapshot()
 
     @property
     def done(self):
@@ -170,14 +185,15 @@ class _ThreadWorker:
 
 
 class Snapshot:
-    __slots__ = ("bytes", "active", "errors", "last_error", "info", "finished")
+    __slots__ = ("bytes", "active", "errors", "last_error", "info", "tcp", "finished")
 
-    def __init__(self, bytes_, active, errors, last_error, info, finished):
+    def __init__(self, bytes_, active, errors, last_error, info, tcp, finished):
         self.bytes = bytes_
         self.active = active
         self.errors = errors
         self.last_error = last_error
         self.info = info
+        self.tcp = tcp
         self.finished = finished
 
 
@@ -190,6 +206,7 @@ class TransferPool:
         self._tls = spec["endpoint"]["scheme"] in ("https", "wss")
         self._mode = cfg.worker_mode
         self._stopped = False
+        self._lock = threading.Lock()
 
     def add_streams(self, count):
         """Start ``count`` more parallel connections."""
@@ -198,10 +215,23 @@ class TransferPool:
         else:
             per_worker = count
         remaining = int(count)
-        while remaining > 0 and not self._stopped:
+        while remaining > 0:
+            with self._lock:
+                if self._stopped:
+                    break
             batch = min(per_worker, remaining)
-            self.workers.append(self._spawn(batch))
-            self.streams += batch
+            worker = self._spawn(batch)
+            with self._lock:
+                if self._stopped:
+                    stopped_late = True
+                else:
+                    self.workers.append(worker)
+                    self.streams += batch
+                    stopped_late = False
+            if stopped_late:
+                worker.request_stop()
+                worker.kill()
+                break
             remaining -= batch
 
     def _spawn(self, streams):
@@ -214,13 +244,16 @@ class TransferPool:
         return _ThreadWorker(self.spec, streams)
 
     def snapshot(self):
+        with self._lock:
+            workers = list(self.workers)
         total = 0
         active = 0
         errors = 0
         last_error = ""
         info = {}
-        finished = bool(self.workers)
-        for worker in self.workers:
+        tcp_snaps = []
+        finished = bool(workers)
+        for worker in workers:
             total += worker.bytes
             active += worker.active
             errors += worker.errors
@@ -228,17 +261,21 @@ class TransferPool:
                 last_error = worker.last_error
             if worker.info:
                 info.update(worker.info)
+            if worker.tcp:
+                tcp_snaps.append(worker.tcp)
             if not worker.done:
                 finished = False
-        return Snapshot(total, active, errors, last_error, info, finished)
+        return Snapshot(total, active, errors, last_error, info, tcpinfo.merge(tcp_snaps), finished)
 
     def stop(self, grace=1.5):
         """Stop every worker; kill the ones that do not exit in time."""
-        self._stopped = True
-        for worker in self.workers:
+        with self._lock:
+            self._stopped = True
+            workers = list(self.workers)
+        for worker in workers:
             worker.request_stop()
         deadline = time.monotonic() + grace
-        for worker in self.workers:
+        for worker in workers:
             if not worker.wait(deadline):
                 worker.kill()
             else:

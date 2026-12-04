@@ -7,7 +7,7 @@
   const PING_SLOTS = 12;
 
   function createCharts(deps) {
-    const { state, $, svgEl, format, t, fmtMs, fmtSpeed, fmtSpeedUnit, fmtInt, fmtDate, reduceMotion } = deps;
+    const { state, $, el, svgEl, format, t, tn, fmtMs, fmtSpeed, fmtSpeedUnit, fmtInt, fmtDate, reduceMotion } = deps;
     const figureStates = new WeakMap();
     const traces = { dirty: true, moving: false, yShown: 0 };
     let pingRects = null;
@@ -15,6 +15,13 @@
     let frameTime = 0;
     let chartBox = null;
     let chartRangeNote = "";
+    let trendBox = null;
+    let trendBound = false;
+    let trendState = null;
+
+    function fmtScale(mbps) {
+      return deps.useGbps && deps.useGbps(mbps) ? fmtSpeedUnit(mbps) : fmtInt(mbps) + " " + t("unit.speed");
+    }
 
     function makeTween(id, formatter) {
       return { id, format: formatter, current: null, target: null, shown: null };
@@ -179,9 +186,11 @@
         return;
       }
       const tile = node.closest(".tile");
-      tile.classList.remove("h-swap");
-      void tile.offsetWidth; // restarts the CSS animation
-      tile.classList.add("h-swap");
+      if (tile) {
+        tile.classList.remove("h-swap");
+        void tile.offsetWidth; // restarts the CSS animation
+        tile.classList.add("h-swap");
+      }
       if (to === null || from === null) {
         node.textContent = formatter(to);
         return;
@@ -263,6 +272,7 @@
 
     function invalidateChartBox() {
       chartBox = null;
+      trendBox = null;
     }
 
     function drawSkyline(items) {
@@ -287,6 +297,11 @@
       ordered.forEach((result) => {
         peak = Math.max(peak, format.speedOf(result, "download") || 0, format.speedOf(result, "upload") || 0);
       });
+      const settings = state.settings || {};
+      const warnShare = Math.max(10, Math.min(100, Number(settings.sla_warn_pct) || 80)) / 100;
+      const slaDown = settings.sla_download_mbps > 0 ? settings.sla_download_mbps * warnShare : 0;
+      const slaUp = settings.sla_upload_mbps > 0 ? settings.sla_upload_mbps * warnShare : 0;
+      peak = Math.max(peak, slaDown, slaUp);
       const yMax = format.niceMax(peak * 1.05);
       const slot = 1000 / Math.max(ordered.length, 24);
       deps.updateChartSteps();
@@ -315,6 +330,33 @@
         path.setAttribute("d", commands.join(""));
         svg.append(path);
       });
+      [
+        [slaDown, "sk-sla sk-sla-down", settings.sla_download_mbps],
+        [slaUp, "sk-sla sk-sla-up", settings.sla_upload_mbps]
+      ].forEach(([eff, cls, rawTarget]) => {
+        if (!(eff > 0)) {
+          return;
+        }
+        const y = Math.max(1, Math.min(99, 100 - (eff / yMax) * 100)).toFixed(2);
+        const line = svgEl("line", cls);
+        line.setAttribute("x1", "0");
+        line.setAttribute("x2", "1000");
+        line.setAttribute("y1", y);
+        line.setAttribute("y2", y);
+        const tip = svgEl("title");
+        tip.textContent = "SLA: " + fmtSpeedUnit(eff) + " (" + fmtSpeedUnit(rawTarget) + ")";
+        line.append(tip);
+        svg.append(line);
+      });
+      const yMaxText = deps.useGbps && deps.useGbps(yMax)
+        ? fmtSpeedUnit(yMax)
+        : fmtInt(yMax) + " " + t("unit.speed");
+      chartRangeNote = t("hist.chart") + " 0–" + yMaxText + ".";
+      announceChartSelection();
+      setChartContext(state.chartPicked ? state.chartItems[state.chartIndex] : null);
+      if (!ordered.length) {
+        return;
+      }
       const surface = svgEl("rect");
       surface.setAttribute("fill", "transparent");
       surface.setAttribute("cursor", "pointer");
@@ -356,12 +398,256 @@
       surface.addEventListener("click", (event) => {
         deps.onChartPick(indexAt(event));
       });
-      const yMaxText = deps.useGbps && deps.useGbps(yMax)
-        ? fmtSpeedUnit(yMax)
-        : fmtInt(yMax) + " " + t("unit.speed");
-      chartRangeNote = t("hist.chart") + " 0–" + yMaxText + ".";
-      announceChartSelection();
-      setChartContext(state.chartPicked ? state.chartItems[state.chartIndex] : null);
+    }
+
+    function drawTrends(buckets, mode, labels, summaryNote) {
+      const svg = $("h-trend-svg");
+      const axis = $("h-trend-axis");
+      svg.textContent = "";
+      axis.textContent = "";
+      trendBox = null;
+      const list = Array.isArray(buckets) ? buckets : [];
+      if (!list.length) {
+        $("h-trend-ymax").textContent = "";
+        $("h-trend-ymid").textContent = "";
+        const note = $("h-trend-note");
+        note.textContent = "";
+        delete note.dataset.picked;
+        trendState = null;
+        return;
+      }
+      const isDay = mode === "day";
+      axis.dataset.mode = isDay ? "day" : "hour";
+      let peak = 1;
+      list.forEach((b) => {
+        if (format.isNumber(b.down)) peak = Math.max(peak, b.down);
+        if (format.isNumber(b.up)) peak = Math.max(peak, b.up);
+      });
+      const yMax = format.niceMax(peak * 1.08);
+      $("h-trend-ymax").textContent = fmtScale(yMax);
+      $("h-trend-ymid").textContent = fmtScale(yMax / 2);
+
+      const slot = 1000 / list.length;
+      [
+        ["trend-grid", 1],
+        ["trend-grid", 50],
+        ["trend-base", 99.5]
+      ].forEach(([cls, yPos]) => {
+        const line = svgEl("line", cls);
+        line.setAttribute("x1", "0");
+        line.setAttribute("x2", "1000");
+        line.setAttribute("y1", String(yPos));
+        line.setAttribute("y2", String(yPos));
+        line.setAttribute("vector-effect", "non-scaling-stroke");
+        svg.append(line);
+      });
+
+      const trackPad = slot * (isDay ? 0.14 : 0.09);
+      const trackW = Math.max(1, slot - 2 * trackPad).toFixed(2);
+      const tracks = svgEl("path", "trend-tracks");
+      tracks.setAttribute(
+        "d",
+        list.map((_, idx) => "M" + (idx * slot + trackPad).toFixed(2) + " 99.5V4h" + trackW + "V99.5z").join("")
+      );
+      svg.append(tracks);
+
+      const cursor = svgEl("rect", "trend-cursor");
+      cursor.setAttribute("y", "1");
+      cursor.setAttribute("width", slot.toFixed(2));
+      cursor.setAttribute("height", "98.5");
+      cursor.setAttribute("visibility", "hidden");
+      svg.append(cursor);
+
+      const barW = slot * (isDay ? 0.24 : 0.33);
+      [
+        ["down", "sk-down", isDay ? 0.24 : 0.14],
+        ["up", "sk-up", isDay ? 0.52 : 0.53]
+      ].forEach(([key, cls, off]) => {
+        const cmds = [];
+        list.forEach((b, idx) => {
+          const val = b[key];
+          if (!format.isNumber(val) || val <= 0) {
+            return;
+          }
+          const h = Math.max(2, (val / yMax) * 97.5).toFixed(2);
+          cmds.push("M" + ((idx + off) * slot).toFixed(2) + " 99.5v-" + h + "h" + barW.toFixed(2) + "v" + h + "z");
+        });
+        const path = svgEl("path", cls);
+        path.setAttribute("d", cmds.join(""));
+        svg.append(path);
+      });
+
+      const makeTick = (cls, text) => {
+        if (el) {
+          return el("span", cls, text);
+        }
+        const node = document.createElement("span");
+        node.className = cls;
+        node.textContent = text;
+        return node;
+      };
+      const trendTicks = list.map((b, idx) => {
+        const majorHour = !isDay && idx % 3 === 0;
+        const minorHour = majorHour && idx % 6 !== 0;
+        const text = isDay
+          ? (labels && labels[idx] ? labels[idx] : String(idx + 1))
+          : (majorHour ? String(b.key).padStart(2, "0") + "h" : "");
+        const tick = makeTick("trend-tick" + (minorHour ? " trend-tick-minor" : ""), text);
+        if (b.count > 0) {
+          tick.dataset.has = "true";
+        }
+        axis.append(tick);
+        return tick;
+      });
+
+      function bucketReadout(idx) {
+        const b = list[idx];
+        const name = labels && labels[idx]
+          ? labels[idx]
+          : (isDay ? String(idx + 1) : String(b.key).padStart(2, "0") + ":00");
+        if (b.count > 0) {
+          const runsText = tn ? tn("hist.trend.runs", b.count) : fmtInt(b.count);
+          return name + " · ↓ " + fmtSpeedUnit(b.down) + " · ↑ " + fmtSpeedUnit(b.up) + " · " + runsText;
+        }
+        return name + " · " + t("hist.trend.empty");
+      }
+
+      const defaultNote = summaryNote !== undefined
+        ? summaryNote
+        : t(isDay ? "hist.trend.note_day" : "hist.trend.note_hour", {
+          n: fmtInt(list.reduce((total, b) => total + b.count, 0))
+        });
+
+      function showTrendSlot(idx) {
+        trendTicks.forEach((tick, k) => {
+          if (k === idx) {
+            tick.dataset.active = "true";
+          } else {
+            delete tick.dataset.active;
+          }
+        });
+        const note = $("h-trend-note");
+        if (idx >= 0 && idx < list.length) {
+          cursor.setAttribute("x", (idx * slot).toFixed(2));
+          cursor.setAttribute("visibility", "visible");
+          note.textContent = bucketReadout(idx);
+          note.dataset.picked = "true";
+        } else {
+          cursor.setAttribute("visibility", "hidden");
+          note.textContent = defaultNote;
+          delete note.dataset.picked;
+        }
+      }
+
+      trendState = { list, slot, show: showTrendSlot, pinned: -1, hovered: -1 };
+      showTrendSlot(-1);
+
+      const surface = svgEl("rect");
+      surface.setAttribute("fill", "transparent");
+      surface.setAttribute("cursor", "pointer");
+      surface.setAttribute("width", "1000");
+      surface.setAttribute("height", "100");
+      const title = svgEl("title");
+      surface.append(title);
+      svg.append(surface);
+
+      function trendIndexAt(event) {
+        if (!trendBox || !trendBox.width) {
+          trendBox = svg.getBoundingClientRect();
+        }
+        if (!trendBox.width) {
+          return 0;
+        }
+        return Math.min(
+          list.length - 1,
+          Math.max(0, Math.floor(((event.clientX - trendBox.left) / trendBox.width) * 1000 / slot))
+        );
+      }
+
+      surface.addEventListener("pointerenter", () => {
+        trendBox = svg.getBoundingClientRect();
+      });
+      surface.addEventListener("pointermove", (event) => {
+        if (!trendState) return;
+        const idx = trendIndexAt(event);
+        if (idx !== trendState.hovered) {
+          trendState.hovered = idx;
+          title.textContent = bucketReadout(idx);
+          trendState.show(idx);
+        }
+      });
+      surface.addEventListener("pointerleave", () => {
+        trendBox = null;
+        if (!trendState) return;
+        trendState.hovered = -1;
+        trendState.show(trendState.pinned);
+      });
+      surface.addEventListener("click", (event) => {
+        if (!trendState) return;
+        const idx = trendIndexAt(event);
+        trendState.pinned = trendState.pinned === idx ? -1 : idx;
+        trendState.show(trendState.pinned);
+      });
+
+      if (!trendBound) {
+        trendBound = true;
+        svg.addEventListener("keydown", (event) => {
+          if (!trendState || !trendState.list.length) return;
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Escape") {
+            return;
+          }
+          event.preventDefault();
+          if (event.key === "Escape") {
+            trendState.pinned = -1;
+          } else {
+            const step = event.key === "ArrowRight" ? 1 : -1;
+            const len = trendState.list.length;
+            if (trendState.pinned < 0) {
+              trendState.pinned = step > 0 ? 0 : len - 1;
+            } else {
+              trendState.pinned = (trendState.pinned + step + len) % len;
+            }
+          }
+          trendState.show(trendState.pinned);
+        });
+        svg.addEventListener("blur", () => {
+          if (trendState && trendState.hovered < 0) {
+            trendState.show(trendState.pinned);
+          }
+        });
+      }
+    }
+
+    function toTraceDir(dir) {
+      if (!dir) {
+        return null;
+      }
+      return Array.isArray(dir.points) ? dir : format.directionFromResult(dir);
+    }
+
+    function drawCompareOverlay(svg, dirA, dirB) {
+      svg.textContent = "";
+      const a = toTraceDir(dirA);
+      const b = toTraceDir(dirB);
+      const peak = format.peakSpeed([a, b]);
+      const yMax = format.niceMax(peak * 1.08);
+      const domain = Math.max(1, (a && a.domain) || 0, (b && b.domain) || 0);
+      [
+        [a, "hc-line-a"],
+        [b, "hc-line-b"]
+      ].forEach(([dir, cls]) => {
+        if (!dir || !Array.isArray(dir.points) || dir.points.length < 2) {
+          return;
+        }
+        const d = dir.points.map((pt, idx) => {
+          const x = Math.max(0, Math.min(1000, (pt[0] / domain) * 1000)).toFixed(1);
+          const y = Math.max(0, Math.min(100, 100 - (pt[1] / yMax) * 100)).toFixed(2);
+          return (idx === 0 ? "M" : "L") + x + "," + y;
+        }).join("");
+        const path = svgEl("path", cls);
+        path.setAttribute("d", d);
+        svg.append(path);
+      });
     }
 
     return {
@@ -375,6 +661,8 @@
       announceChartSelection,
       setChartContext,
       drawSkyline,
+      drawTrends,
+      drawCompareOverlay,
       invalidateChartBox
     };
   }

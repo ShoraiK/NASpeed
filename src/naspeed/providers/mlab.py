@@ -58,10 +58,12 @@ class MLab(Provider):
     notice_url = PRIVACY_URL
     single_stream = True
 
-    def _locate(self):
+    def _locate(self, source_ip=""):
         url = LOCATE_URL % (APP_ID, urllib.parse.quote(__version__))
         try:
-            status, _headers, body = netutil.http_fetch(url)
+            status, _headers, body = (
+                netutil.http_fetch(url, source_ip=source_ip) if source_ip else netutil.http_fetch(url)
+            )
         except netutil.NetError as exc:
             raise ProviderError("provider_unavailable", exc.detail)
         if status in (204, 429, 502, 503):
@@ -96,17 +98,23 @@ class MLab(Provider):
         }
 
     def _rank(self, results, ctx):
+        src = getattr(ctx, "source_ip", "")
         servers = [self._server(item) for item in results]
         targets = {s["id"]: ("wss", s["host"], 443) for s in servers}
+        if src:
+            return rank_servers(servers, targets, ctx.ip_version, source_ip=src)
         return rank_servers(servers, targets, ctx.ip_version)
 
     def list_servers(self, ctx, query=""):
-        servers, _ = self._cached(("servers", ctx.ip_version), lambda: self._rank(self._locate(), ctx), 120)
+        src = getattr(ctx, "source_ip", "")
+        key = ("servers", ctx.ip_version, src) if src else ("servers", ctx.ip_version)
+        servers, _ = self._cached(key, lambda: self._rank(self._locate(src), ctx), 120)
         return [dict(s) for s in servers]
 
     def open(self, ctx, server_id=""):
+        src = getattr(ctx, "source_ip", "")
         # Access tokens are short-lived: always ask for fresh URLs.
-        results = self._locate()
+        results = self._locate(src)
         ranked, endpoints = self._rank(results, ctx)
         try:
             server = pick_server(ranked, server_id)
@@ -117,7 +125,7 @@ class MLab(Provider):
         endpoint = endpoints.get(server["id"])
         if endpoint is None:
             raise ProviderError("server_unreachable", server.get("host", ""))
-        endpoint = ensure_family(endpoint, ctx.ip_version)
+        endpoint = ensure_family(endpoint, ctx.ip_version, src) if src else ensure_family(endpoint, ctx.ip_version)
         paths = {}
         for direction, key in (("download", DOWNLOAD_KEY), ("upload", UPLOAD_KEY)):
             parts = urllib.parse.urlsplit(item["urls"][key])

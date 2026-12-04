@@ -14,13 +14,14 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 function fixture(options = false) {
   const opts = typeof options === "boolean" ? { desktop: options } : (options || {});
   let desktop = !!opts.desktop;
-  const nodes = new Map(), events = {}, requests = [], dialogs = [], downloads = [], paints = [], copied = [];
+  const nodes = new Map(), events = {}, docEvents = {}, requests = [], dialogs = [], downloads = [], paints = [], copied = [];
+  const prefStore = {};
   let testRenders = 0;
   let answer = () => Promise.resolve({}), confirmation = () => Promise.resolve(true);
   function element(tag) {
     const attrs = {}, listeners = {};
     return {
-      tag, value: "", children: [], dataset: {}, listeners, isConnected: true,
+      tag, value: "", style: {}, children: [], dataset: {}, listeners, isConnected: true,
       classList: { add() {}, remove() {} },
       closest() { return this; },
       contains(node) { return this.children.includes(node); },
@@ -50,13 +51,18 @@ function fixture(options = false) {
     };
   }
   const document = {
-    cookie: "", body: {},
+    cookie: "", body: {}, documentElement: {},
     getElementById(id) {
       if (!nodes.has(id)) nodes.set(id, element("div"));
       return nodes.get(id);
     },
     createElement: element, createElementNS: (_, tag) => element(tag),
-    querySelector: () => element("div"), querySelectorAll: () => [], addEventListener() {}
+    querySelector: () => element("div"),
+    querySelectorAll(sel) {
+      if (sel === "dialog[open]") return [...nodes.values()].filter(n => n.open);
+      return [];
+    },
+    addEventListener(type, fn) { docEvents[type] = fn; }
   };
   function request(method, endpoint, body) {
     requests.push({method, endpoint, body});
@@ -64,7 +70,13 @@ function fixture(options = false) {
   }
   const window = {
     matchMedia: query => ({get matches() { return query.includes("min-width") ? desktop : query.includes("coarse") && !desktop; }}),
-    NASpeedPrefs:{get: () => null, speedUnit: () => speedPref, set: (_k, v) => { speedPref = v || ""; }},
+    NASpeedPrefs:{
+      get: k => (k in prefStore ? prefStore[k] : null),
+      speedUnit: () => speedPref,
+      theme: () => "",
+      applyTheme() {},
+      set: (k, v) => { if (k === "speedUnit") speedPref = v || ""; else if (v) prefStore[k] = v; else delete prefStore[k]; }
+    },
     IntersectionObserver: opts.IntersectionObserver,
     performance: { now: () => 0 },
     requestAnimationFrame: () => 1,
@@ -72,38 +84,66 @@ function fixture(options = false) {
     setTimeout() {}, clearTimeout() {}, addEventListener(type, fn) { events[type] = fn; }
   };
   let speedPref = "";
+  const navObj = Object.assign({ clipboard: { writeText(text) { copied.push(text); return Promise.resolve(); } } }, opts.navigator || {});
   const context = {
     window, document, Intl, URL:{createObjectURL(blob){downloads.push(blob);return "blob:csv";}},
-    Blob, request, paint(data) { paints.push(data); }, countRender() { testRenders += 1; },
-    navigator: { clipboard: { writeText(text) { copied.push(text); return Promise.resolve(); } } },
+    Blob, AbortController, setInterval, clearInterval, setTimeout, clearTimeout,
+    Uint8Array, ArrayBuffer, request, paint(data) { paints.push(data); }, countRender() { testRenders += 1; },
+    navigator: navObj,
     confirm(title, body) { dialogs.push(body); return confirmation(); },
     fetch(url, options) { return request(options.method, url, JSON.parse(options.body)); }
   };
-  for (const name of ["i18n.js", "format.js", "api.js", "charts.js", "history.js", "settings.js"]) {
+  for (const name of ["i18n.js", "format.js", "api.js", "charts.js", "history.js", "settings.js", "lan.js"]) {
     vm.runInNewContext(web(name), context);
   }
   vm.runInNewContext(web("app.js").replace("  init();", `
     const realConfirmDialog = confirmDialog;
     const realRenderControls = renderControls;
     const realRenderHistory = renderHistory;
+    const realRenderRoute = renderRoute;
     api = request;
     renderTest = countRender;
     renderRoute = renderControls = function () {};
     renderHistory = function () { historyLanguage = lang; paint(state.history); };
     confirmDialog = confirm;
     window.testUI = { state, bind, testEnded, loadHistory, exportCsv, clearHistory, showView, renderHistoryList,
-      renderServerRows, drawSkyline, loadDetails, startTest, renderStatus, modelFromLive,
-      buildProviders, realConfirmDialog, realRenderControls, realRenderHistory, openServers,
+      renderServerRows, drawSkyline, loadDetails, startTest, renderStatus, renderPing, modelFromLive,
+      buildProviders, realConfirmDialog, realRenderControls, realRenderHistory, realRenderRoute, openServers,
       setSpeedUnit, fmtSpeedUnit, renderDirection,
+      openCompare, startCompare, formatCompareSummary,
       buildSettings: () => settingsUi.buildSettings(),
+      addCustomServer: () => settingsUi.addCustomServer(),
+      loadNetwork: () => settingsUi.loadNetwork(),
+      loadSchedule: () => settingsUi.loadSchedule(),
+      saveSetting: (patch, onErr) => settingsUi.saveSetting(patch, onErr),
+      saveWebhookUrl: () => settingsUi.saveWebhookUrl(),
+      testWebhook: () => settingsUi.testWebhook(),
+      loadLast,
+      resync,
+      pickPageSize: size => historyUi.pickPageSize(size),
       pickChart: (index, keep) => historyUi.pickChart(index, keep),
       clearChartPick: () => historyUi.clearChartPick(),
       renderProviderTable: items => historyUi.renderProviderTable(items),
-      setFilter: id => historyUi.setFilter(id) };
+      setFilter: id => historyUi.setFilter(id),
+      setFilters: p => historyUi.setFilters(p),
+      setTrendMode: m => historyUi.setTrendMode(m),
+      openHistCompare: id => historyUi.openHistCompare(id),
+      exportJson: () => historyUi.exportJson(),
+      importJsonFile: file => historyUi.importJsonFile(file),
+      cachedLang,
+      adoptSavedLanguage,
+      openShare,
+      renderShareCard,
+      openLan,
+      toggleLan,
+      renderLan,
+      formatLanSummary,
+      NASpeedLan: window.NASpeedLan,
+      NASpeedFormat: window.NASpeedFormat };
   `), context);
   const ui = window.testUI;
   ui.bind();
-  return {ui, state:ui.state, window, node:id => document.getElementById(id), document, events, requests,
+  return {ui, state:ui.state, window, node:id => document.getElementById(id), document, events, docEvents, requests,
     dialogs, downloads, paints, copied, get testRenders() { return testRenders; },
     api(fn) { answer = fn; }, confirmWith(fn) { confirmation = fn; },
     setDesktop(value) { desktop = value; }};
@@ -603,6 +643,587 @@ async function uiImprovementsPoint4() {
   assert.match(csv, /120000000,30000000,100000000,25000000/);
 }
 
+async function fase1MotorAndFeatures() {
+  // Telemetry facts: Bufferbloat grade, loaded P95, TCP retransmissions, M-Lab server Mbps.
+  const f = fixture();
+  f.state.providers = [
+    { id: "ookla", name: "Ookla Speedtest", selectable_servers: true, searchable: true },
+    { id: "cloudflare", name: "Cloudflare", selectable_servers: false },
+    { id: "mlab", name: "M-Lab NDT7", selectable_servers: true, notice: "mlab_privacy" },
+    { id: "librespeed", name: "LibreSpeed", selectable_servers: true }
+  ];
+  f.state.info = {
+    version: "1.3.0",
+    mode: "platform",
+    options: { durations: { quick: 5, standard: 8, long: 15 }, connections: ["auto", "4"], ip_versions: ["auto", "4"], test_modes: ["full", "download", "ping"], history_max: 1000 }
+  };
+  f.state.settings = { test_mode: "full", duration: "standard", connections: "auto", ip_version: "auto", history_limit: 300, save_history: true, custom_librespeed_servers: [] };
+  f.ui.buildSettings();
+
+  const fullModel = f.ui.modelFromLive({
+    status: "done",
+    phase: "done",
+    mode: "full",
+    provider: { id: "mlab", name: "M-Lab NDT7" },
+    ping: { latency: 12.0, p95: 15.0, jitter: 0.8, low: 11.0, high: 16.0, values: [11, 12] },
+    download: { done: true, mbps: 900, peak_mbps: 950, bytes: 1e8, streams_used: 1, latency: 20, latency_p95: 25, tcp: { retrans: 2 } },
+    upload: { done: true, mbps: 800, peak_mbps: 850, bytes: 9e7, streams_used: 1, latency: 30, latency_p95: 38, server_mbps: 790, tcp: { retrans: 0 } },
+    bufferbloat: { grade: "A", delta_ms: 18.0 },
+    started_at: 200,
+    elapsed: 20
+  });
+  f.state.test = null;
+  f.ui.renderDirection("up", fullModel, true);
+  const upText = f.node("up-facts").children.map(c => c.textContent).join(" | ");
+  assert.match(upText, /P95 38\.0 ms/);
+  assert.match(upText, /Server 790\.0 Mbps/);
+  assert.doesNotMatch(upText, /retransmission/);
+
+  f.ui.renderDirection("down", fullModel, true);
+  const downText = f.node("down-facts").children.map(c => c.textContent).join(" | ");
+  assert.match(downText, /2 TCP retransmissions/);
+
+  // Custom LibreSpeed servers add & validation in Settings.
+  f.node("custom-srv-name").value = "Bad";
+  f.node("custom-srv-url").value = "ftp://bad.local";
+  await f.ui.addCustomServer();
+  assert.match(f.node("custom-srv-err").textContent, /valid http/);
+
+  f.requests.length = 0;
+  f.api(async (_m, _e, body) => ({ ...f.state.settings, ...body }));
+  f.node("custom-srv-name").value = "Lab Node";
+  f.node("custom-srv-url").value = "https://speed.lab.lan";
+  const ok = await f.ui.addCustomServer();
+  assert.equal(ok, true);
+  assert.equal(f.state.settings.custom_librespeed_servers.length, 1);
+  assert.equal(f.state.settings.custom_librespeed_servers[0].server, "https://speed.lab.lan");
+
+  // CSV export includes new telemetry columns.
+  f.state.view = "history";
+  f.state.history = snapshot("r_f1", [{ id: "r1", ts: 300, provider: "mlab" }]);
+  f.api(async () => ({ items: [{
+    id: "r1", ts: 300, provider: "mlab", mode: "download",
+    ping: { latency: 12, jitter: 1 },
+    download: { mbps: 500, peak_mbps: 520, streams: 4, bytes: 1e7, measured_bytes: 8e6, latency: 20, latency_p95: 25, tcp: { retrans: 3 } },
+    upload: null,
+    bufferbloat: { grade: "A+", delta_ms: 4 }
+  }] }));
+  f.ui.exportCsv();
+  await flush();
+  const csv = await f.downloads.at(-1).text();
+  assert.match(csv, /test_mode,bufferbloat_grade,bufferbloat_delta_ms,download_loaded_p95_ms/);
+  assert.match(csv, /download,A\+,4,25,,3,,/);
+
+  // Compare dialog starts sequential comparison via POST /compare/start.
+  f.ui.openCompare();
+  assert.equal(f.node("dlg-compare").open, true);
+  f.requests.length = 0;
+  f.api(async () => ({ running: true, test: { id: "cmp1", status: "running", compare: { id: "cmp1", index: 0, total: 3, done: false, results: [], errors: {} } } }));
+  f.ui.startCompare(false);
+  await flush();
+  const postCmp = f.requests.find(r => r.endpoint === "/compare/start");
+  assert.ok(postCmp);
+  assert.deepEqual(postCmp.body.providers, ["ookla", "cloudflare", "librespeed"]);
+  const cmpText = f.ui.formatCompareSummary({
+    results: [{ provider_name: "Cloudflare", download: { mbps: 900 }, upload: { mbps: 500 }, ping: { latency: 12 }, bufferbloat: { grade: "A", delta_ms: 12 } }]
+  });
+  assert.match(cmpText, /Cloudflare: 900\.0 Mbps \/ 500\.0 Mbps .* Bufferbloat A \(\+12\.0 ms\)/);
+}
+
+async function fase2NasFeatures() {
+  const f = fixture();
+  f.state.providers = [
+    { id: "ookla", name: "Ookla Speedtest", selectable_servers: true },
+    { id: "cloudflare", name: "Cloudflare", selectable_servers: false },
+    { id: "mlab", name: "M-Lab NDT7", selectable_servers: true, notice: "mlab_privacy" },
+    { id: "librespeed", name: "LibreSpeed", selectable_servers: true }
+  ];
+  f.state.info = {
+    version: "1.3.0",
+    mode: "platform",
+    options: {
+      durations: { quick: 5, standard: 8, long: 15 },
+      connections: ["auto", "4"],
+      ip_versions: ["auto", "4"],
+      test_modes: ["full", "download", "ping"],
+      schedule_intervals: [1, 6, 24, 168],
+      webhook_triggers: ["sla_breach", "always"],
+      webhook_formats: ["generic", "discord", "slack", "ntfy"],
+      history_max: 1000
+    },
+    schedule: { enabled: false, interval_hours: 6, monthly_bytes: 250000000, monthly_budget_gb: 50, last_status: "idle" }
+  };
+  f.state.settings = {
+    test_mode: "full", duration: "standard", connections: "auto", ip_version: "auto",
+    history_limit: 300, save_history: true, custom_librespeed_servers: [],
+    schedule_enabled: true, schedule_interval_hours: 6, schedule_provider: "cloudflare",
+    schedule_mode: "full", schedule_duration: "quick", schedule_monthly_budget_gb: 50,
+    schedule_defer_busy: true,
+    sla_download_mbps: 1000, sla_upload_mbps: 500, sla_max_ping_ms: 20, sla_warn_pct: 80,
+    webhook_enabled: true, webhook_url: "https://hooks.example.com/123",
+    webhook_on: "sla_breach", webhook_format: "discord", source_ip: ""
+  };
+  f.ui.buildSettings();
+  assert.match(f.node("sched-status").textContent, /250 MB \/ 50 GB/);
+
+  // Load network interfaces and populate #set-source-ip.
+  f.api(async (_m, ep) => {
+    if (ep === "/network") {
+      return {
+        source_ip: "",
+        interfaces: [{
+          name: "eth0", operstate: "up", speed_mbps: 2500, duplex: "full", mtu: 1500,
+          is_default: true, ipv4: ["192.168.1.50"], ipv6: [], warnings: ["nic_100m"]
+        }]
+      };
+    }
+    return {};
+  });
+  await f.ui.loadNetwork();
+  assert.equal(f.node("net-ifaces").children.length, 1);
+  assert.equal(f.node("net-empty").hidden, true);
+  assert.ok(f.node("set-source-ip").children.some(opt => opt.value === "192.168.1.50"));
+
+  // Test webhook button sends POST /webhook/test and shows status.
+  f.requests.length = 0;
+  f.api(async (_m, ep) => ep === "/webhook/test" ? { ok: true, status: 204, error: "" } : {});
+  f.node("set-webhook-url").value = "https://hooks.example.com/123";
+  const ok = await f.ui.testWebhook();
+  assert.equal(ok, true);
+  assert.equal(f.requests[0].endpoint, "/webhook/test");
+  assert.match(f.node("webhook-status").textContent, /204/);
+
+  // Live model displays SLA breach and NIC warnings + percentage facts.
+  const warnModel = f.ui.modelFromLive({
+    status: "done", phase: "done", trigger: "scheduled", mode: "full", saved: true,
+    provider: { id: "cloudflare", name: "Cloudflare" },
+    ping: { latency: 12, jitter: 1, low: 10, high: 14, values: [12] },
+    download: { done: true, mbps: 600, peak_mbps: 650, bytes: 1e8, streams_used: 8 },
+    upload: { done: true, mbps: 450, peak_mbps: 480, bytes: 8e7, streams_used: 8 },
+    sla: { status: "below", download_pct: 60.0, upload_pct: 90.0, breaches: ["download"] },
+    nic: { name: "eth0", speed_mbps: 1000, duplex: "full", mtu: 1500, warnings: ["nic_link_cap"] },
+    started_at: 400, elapsed: 18
+  });
+  f.node("progress").style = {};
+  f.ui.renderStatus(warnModel);
+  assert.match(f.node("status-sub").textContent, /SLA target/);
+  assert.match(f.node("status-sub").textContent, /physical NIC/);
+  f.ui.renderDirection("down", warnModel, true);
+  assert.match(f.node("down-facts").children.map(c => c.textContent).join(" "), /SLA 60%/);
+
+  // History badges and CSV columns include trigger, nic and sla.
+  f.state.view = "history";
+  f.state.history = snapshot("r_f2", [{
+    id: "r2", ts: 500, provider: "cloudflare", provider_name: "Cloudflare",
+    trigger: "scheduled", download: { mbps: 600 }, upload: { mbps: 450 }, ping: { latency: 12 },
+    sla: { status: "below", breaches: ["download"], download_pct: 60, upload_pct: 90 },
+    nic: { name: "eth0", speed_mbps: 1000, warnings: ["nic_link_cap"] }
+  }]);
+  f.ui.realRenderHistory();
+  const barSummary = f.node("h-list").children[1].children[0];
+  const provBadges = barSummary.children[1].children.map(c => c.textContent);
+  assert.deepEqual(provBadges, ["Auto", "SLA ↓"]);
+
+  f.api(async () => ({ items: f.state.history.items }));
+  f.ui.exportCsv();
+  await flush();
+  const csv = await f.downloads.at(-1).text();
+  assert.match(csv, /trigger,nic_name,nic_speed_mbps,nic_warnings,sla_status,sla_download_pct,sla_upload_pct,sla_breaches,note/);
+  assert.match(csv, /scheduled,eth0,1000,nic_link_cap,below,60,90,download,/);
+}
+
+async function punto1Y3Completos() {
+  const f = fixture(true);
+  const nowSec = Math.floor(Date.now() / 1000);
+  f.state.view = "history";
+  f.state.settings = { sla_download_mbps: 1000, sla_upload_mbps: 500, sla_warn_pct: 80 };
+  const items = [
+    {
+      id: "h1", ts: nowSec - 3600, provider: "cloudflare", provider_name: "Cloudflare",
+      server: { name: "Madrid" }, client: { ip: "198.51.100.9", isp: "FiberCo" },
+      trigger: "manual", download: { mbps: 900, points: [[0, 700], [5, 900]], domain: 10 },
+      upload: { mbps: 480 }, ping: { latency: 8 }, bufferbloat: { grade: "A", delta_ms: 4 },
+      note: "fiber baseline"
+    },
+    {
+      id: "h2", ts: nowSec - 10 * 86400, provider: "ookla", provider_name: "Speedtest",
+      server: { name: "Paris" }, client: { ip: "198.51.100.9", isp: "FiberCo" },
+      trigger: "scheduled", download: { mbps: 400, points: [[0, 300], [5, 400]], domain: 10 },
+      upload: { mbps: 200 }, ping: { latency: 25 }, bufferbloat: { grade: "C", delta_ms: 42 },
+      note: ""
+    }
+  ];
+  f.state.history = snapshot("r_p3", items);
+  f.api(async (_m, ep, body) => {
+    if (ep.startsWith("/history?ids=")) return { items };
+    if (ep === "/history/note") return { ok: true, item: { ...items[0], note: body.note } };
+    if (ep === "/history?summary=1") return snapshot("r_p3_n", items);
+    if (ep === "/history") return { items };
+    return {};
+  });
+
+  // 1. SLA reference lines on skyline + trends chart (hourly & daily).
+  f.ui.realRenderHistory();
+  await flush();
+  const skyClasses = f.node("h-skyline").children.map(c => c.getAttribute("class") || "");
+  assert.ok(skyClasses.includes("sk-sla sk-sla-down"));
+  assert.ok(skyClasses.includes("sk-sla sk-sla-up"));
+  assert.equal(f.node("h-trends").hidden, false);
+  assert.ok(f.node("h-trend-ymax").textContent.length > 0);
+  assert.ok(f.node("h-trend-ymid").textContent.length > 0);
+  assert.equal(f.node("h-trend-axis").dataset.mode, "hour");
+  assert.equal(f.node("h-trend-axis").children.length, 24);
+  const trendClasses = f.node("h-trend-svg").children.map(c => c.getAttribute("class") || "");
+  assert.ok(trendClasses.includes("trend-tracks"));
+  assert.ok(trendClasses.includes("sk-down"));
+  assert.ok(trendClasses.includes("sk-up"));
+  assert.ok(f.node("h-trend-note").textContent.length > 0);
+  f.ui.setTrendMode("day");
+  assert.equal(f.node("h-trend-mode").value, "day");
+  assert.equal(f.node("h-trend-axis").dataset.mode, "day");
+  assert.equal(f.node("h-trend-axis").children.length, 7);
+
+  // 2. Combined filters + clear filter reset.
+  f.ui.setFilters({ range: "24h", trigger: "manual", provider: "cloudflare", server: "Madrid" });
+  f.ui.realRenderHistory();
+  assert.equal(f.node("h-list").children.length, 2); // header + 1 matching row
+  assert.equal(f.node("h-filter-clear").hidden, false);
+  f.node("h-filter-clear").click();
+  f.ui.realRenderHistory();
+  assert.equal(f.state.historyRange, "all");
+  assert.equal(f.node("h-list").children.length, 3); // header + 2 rows
+
+  // 3. Inline note persistence & CSV column.
+  const bar1 = f.node("h-list").children[1];
+  assert.equal(bar1.children[0].children[1].children.map(c => c.textContent).includes("fiber baseline"), true);
+  bar1.open = true;
+  await bar1.listeners.toggle();
+  await flush();
+  const noteRow = bar1.children.find(c => c.tag === "dl").children.find(c => c.className === "note-row");
+  noteRow.children[0].value = "updated night check";
+  noteRow.children[1].click();
+  await flush();
+  assert.equal(items[0].note, "updated night check");
+
+  // 4. Side-by-side 2-measurement comparison dialog + overlay traces.
+  f.api(async (_m, ep) => ep.includes("h2") ? { items: [items[0], items[1]] } : { items: [items[0]] });
+  f.ui.openHistCompare("h1");
+  await flush();
+  assert.equal(f.node("dlg-hist-compare").open, true);
+  assert.equal(f.node("hc-table-body").children.length, 5);
+  assert.deepEqual(f.node("hc-svg").children.map(c => c.getAttribute("class")), ["hc-line-a", "hc-line-b"]);
+  f.node("dlg-hist-compare").close();
+
+  // 5. JSON backup export & import.
+  f.api(async () => ({ items }));
+  f.ui.exportJson();
+  await flush();
+  const exported = JSON.parse(await f.downloads.at(-1).text());
+  assert.equal(exported.format, "naspeed-history-v1");
+  assert.equal(exported.count, 2);
+  let importCall = null;
+  f.api(async (m, ep, body) => {
+    if (ep === "/history/import") { importCall = body; return { imported: 1, total: 3, revision: "r_imp" }; }
+    return snapshot("r_imp", items);
+  });
+  await f.ui.importJsonFile({ text: () => Promise.resolve(JSON.stringify({ items: [{ id: "h3", ts: nowSec }] })) });
+  await flush();
+  assert.equal(importCall.mode, "merge");
+  assert.equal(importCall.items[0].id, "h3");
+
+  // 6. Shareable SVG card (IP/ISP omitted cleanly without "hidden" text, Bufferbloat stamp styled).
+  f.ui.openShare(items[0]);
+  assert.equal(f.node("dlg-share").open, true);
+  let svgText = decodeURIComponent(f.node("share-dl-svg").href.split(",")[1]);
+  assert.ok(!svgText.includes("198.51.100.9"));
+  assert.ok(!svgText.includes("FiberCo"));
+  assert.ok(!svgText.toLowerCase().includes("hidden"));
+  assert.ok(svgText.includes("#34c77b"));
+  assert.ok(svgText.includes("+4.0 ms"));
+  assert.ok(svgText.includes("updated night check"));
+  f.node("share-hide-privacy").click();
+  svgText = decodeURIComponent(f.node("share-dl-svg").href.split(",")[1]);
+  assert.ok(svgText.includes("198.51.100.9"));
+  f.node("dlg-share").close();
+
+  // Styled Bufferbloat score pill in Latency tile.
+  f.ui.renderPing({
+    ping: { latency: 8.5, jitter: 0.5, low: 8, high: 9 },
+    bufferbloat: { grade: "A", delta_ms: 4.0, down_delta_ms: 2.5, up_delta_ms: 4.0 }
+  }, true);
+  assert.equal(f.node("ping-bloat").hidden, false);
+  assert.equal(f.node("ping-bloat-grade").textContent, "A");
+  assert.equal(f.node("ping-bloat-grade").dataset.grade, "A");
+  assert.equal(f.node("ping-bloat-label").textContent, "Bufferbloat");
+  assert.equal(f.node("ping-bloat-meta").textContent, "+4.0 ms");
+  assert.match(f.node("ping-bloat").title, /\+2\.5 ms.*\+4\.0 ms/);
+  f.ui.renderPing({ ping: { latency: 8.5, jitter: 0.5, low: 8, high: 9 }, bufferbloat: null }, true);
+  assert.equal(f.node("ping-bloat").hidden, true);
+  assert.equal(f.node("ping-bloat-grade").dataset.grade, undefined);
+
+  // 7. LAN speed test runner (mocked 4 MB chunks + latency) & UI dialog binding.
+  let clk = 0;
+  const lanUpdates = [];
+  const runner = f.ui.NASpeedLan.createLanRunner({
+    baseUrl: "/v2/proxy/naspeed/api",
+    requestOptions: m => ({ method: m, headers: {} }),
+    now: () => (clk += 2000),
+    fetch: async (url) => {
+      if (url.includes("/lan/ping")) return { ok: true, json: async () => ({ ok: true }) };
+      if (url.includes("/lan/down")) return { ok: true, arrayBuffer: async () => new ArrayBuffer(4194304) };
+      return { ok: true, json: async () => ({ ok: true, bytes: 4194304 }) };
+    },
+    onUpdate: snap => lanUpdates.push(snap)
+  });
+  const lanSnap = await runner.start();
+  assert.equal(lanSnap.status, "done");
+  assert.ok(lanSnap.ping.latency > 0 && lanSnap.down.mbps > 0 && lanSnap.up.mbps > 0);
+  f.state.lan = lanSnap;
+  f.ui.openLan();
+  assert.equal(f.node("dlg-lan").open, true);
+  assert.equal(f.node("lan-copy").hidden, false);
+  assert.match(f.ui.formatLanSummary(), /Local network test/);
+  f.node("dlg-lan").close();
+
+  // 8. Browser language auto-detection + saved setting precedence.
+  const fEs = fixture({ navigator: { languages: ["es-ES", "en"] } });
+  assert.equal(fEs.ui.cachedLang(), "es");
+  fEs.state.settings = { language: "de" };
+  fEs.ui.adoptSavedLanguage();
+  assert.equal(fEs.ui.cachedLang(), "de");
+
+  // 9. Global keyboard shortcuts (1/2/3/4/R), Monitor tab & input/dialog suppression.
+  f.state.info = { version: "1.3.0", options: {} };
+  const monCalls = [];
+  f.api(async (_m, ep) => {
+    monCalls.push(ep);
+    if (ep === "/schedule") return { enabled: false, interval_hours: 6, monthly_bytes: 0, monthly_budget_gb: 50 };
+    if (ep === "/network") return { source_ip: "", interfaces: [] };
+    if (ep === "/settings") return { ...f.state.settings };
+    if (ep === "/history?summary=1") return snapshot("r_mon", items);
+    return {};
+  });
+  f.docEvents.keydown({ key: "2", defaultPrevented: false });
+  assert.equal(f.state.view, "history");
+  monCalls.length = 0;
+  f.docEvents.keydown({ key: "3", defaultPrevented: false });
+  assert.equal(f.state.view, "monitor");
+  await flush();
+  assert.ok(monCalls.includes("/schedule") && monCalls.includes("/network"));
+  f.node("mon-lan-open").click();
+  assert.equal(f.node("dlg-lan").open, true);
+  f.node("dlg-lan").close();
+  f.node("set-sched-defer").click();
+  await flush();
+  assert.ok(f.node("mon-status").textContent.length > 0);
+  assert.equal(f.node("mon-status").textContent, f.node("set-status").textContent);
+
+  monCalls.length = 0;
+  f.docEvents.keydown({ key: "4", defaultPrevented: false });
+  assert.equal(f.state.view, "settings");
+  assert.ok(!monCalls.includes("/schedule") && !monCalls.includes("/network"));
+  f.docEvents.keydown({ key: "1", defaultPrevented: false });
+  assert.equal(f.state.view, "test");
+  // Typing inside input must NOT switch view.
+  f.docEvents.keydown({ key: "2", target: { tagName: "INPUT" }, defaultPrevented: false });
+  assert.equal(f.state.view, "test");
+  // Open dialog must NOT trigger shortcuts.
+  f.node("dlg-lan").open = true;
+  f.docEvents.keydown({ key: "2", defaultPrevented: false });
+  assert.equal(f.state.view, "test");
+  f.node("dlg-lan").open = false;
+  // R on Test view invokes startTest(false).
+  let rStarted = false;
+  f.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
+  f.state.providerId = "cloudflare";
+  f.api(async (_m, ep) => {
+    if (ep === "/test/start") { rStarted = true; return { test: { id: "t_r", status: "running", phase: "ping" } }; }
+    return {};
+  });
+  f.docEvents.keydown({ key: "r", defaultPrevented: false, preventDefault() {} });
+  await flush();
+  assert.equal(rStarted, true);
+}
+
+async function optimizationAndRaceFixes() {
+  // 1. Custom server datalist must not double-prefix "custom:".
+  const f = fixture(true);
+  f.state.providers = [
+    { id: "cloudflare", name: "Cloudflare" },
+    { id: "librespeed", name: "LibreSpeed" }
+  ];
+  f.state.info = {
+    version: "1.3.0",
+    options: { durations: { quick: 5, standard: 8 }, connections: ["auto"], ip_versions: ["auto"], history_max: 1000 }
+  };
+  f.state.settings = {
+    test_mode: "full", duration: "standard", connections: "auto", ip_version: "auto", history_limit: 200,
+    custom_librespeed_servers: [{ id: "custom:nas1", name: "NAS Local" }, { id: "plain1", name: "Plain" }]
+  };
+  f.ui.buildSettings();
+  assert.deepEqual(
+    f.node("sched-server-list").children.map(opt => opt.value),
+    ["custom:nas1", "custom:plain1"]
+  );
+
+  // 2. Rapid saveSetting() calls serialize in order; out-of-order network/schedule responses are ignored.
+  const resolvers = [];
+  f.api((_m, ep) => new Promise(resolve => { resolvers.push({ ep, resolve }); }));
+  const s1 = f.ui.saveSetting({ duration: "quick" });
+  const s2 = f.ui.saveSetting({ duration: "long" });
+  await flush();
+  assert.equal(resolvers.length, 1);
+  resolvers[0].resolve({ ...f.state.settings, duration: "quick" });
+  await flush();
+  assert.equal(resolvers.length, 2);
+  resolvers[1].resolve({ ...f.state.settings, duration: "long" });
+  await Promise.all([s1, s2]);
+  assert.equal(f.state.settings.duration, "long");
+
+  const netResolvers = [];
+  f.api((_m, ep) => new Promise(resolve => { if (ep === "/network") netResolvers.push(resolve); else resolve({}); }));
+  const n1 = f.ui.loadNetwork();
+  const n2 = f.ui.loadNetwork();
+  netResolvers[1]({ source_ip: "", interfaces: [{ name: "eth_new", operstate: "up", ipv4: ["10.0.0.2"], ipv6: [], warnings: [] }] });
+  netResolvers[0]({ source_ip: "", interfaces: [{ name: "eth_old", operstate: "up", ipv4: ["10.0.0.1"], ipv6: [], warnings: [] }] });
+  await Promise.all([n1, n2]);
+  assert.equal(f.state.network.interfaces[0].name, "eth_new");
+
+  const schResolvers = [];
+  f.api((_m, ep) => new Promise(resolve => { if (ep === "/schedule") schResolvers.push(resolve); else resolve({}); }));
+  const sc1 = f.ui.loadSchedule();
+  const sc2 = f.ui.loadSchedule();
+  schResolvers[1]({ enabled: true, interval_hours: 6, monthly_bytes: 999, monthly_budget_gb: 50 });
+  schResolvers[0]({ enabled: true, interval_hours: 6, monthly_bytes: 111, monthly_budget_gb: 50 });
+  await Promise.all([sc1, sc2]);
+  assert.equal(f.state.schedule.monthly_bytes, 999);
+
+  // 3. Note edit updates revision, external note change invalidates detailCache, and Gbps delta unit is accurate.
+  f.state.view = "history";
+  const a = { id: "c1", ts: 200, provider: "cloudflare", provider_name: "Cloudflare", download: { mbps: 2500, series: [2000, 2500], elapsed: 10 }, upload: { mbps: 1500 }, ping: { latency: 10 }, note: "v1" };
+  const b = { id: "c2", ts: 100, provider: "ookla", provider_name: "Ookla", download: { mbps: 1000, series: [800, 1000], elapsed: 10 }, upload: { mbps: 500 }, ping: { latency: 15 }, note: "" };
+  f.state.history = snapshot("rev_initial", [a, b]);
+  let idFetches = 0;
+  f.api(async (_m, ep, body) => {
+    if (ep.startsWith("/history?ids=")) {
+      idFetches += 1;
+      return { items: ep.includes("c2") ? [a, b] : [a] };
+    }
+    if (ep === "/history/note") {
+      return { ok: true, item: { ...a, note: body.note }, revision: "rev_note_2" };
+    }
+    return {};
+  });
+  f.ui.realRenderHistory();
+  const barA = f.node("h-list").children[1];
+  barA.open = true;
+  await barA.listeners.toggle();
+  await flush();
+  const noteRow = barA.children.find(c => c.tag === "dl").children.find(c => c.className === "note-row");
+  noteRow.children[0].value = "v2";
+  noteRow.children[1].click();
+  await flush();
+  assert.equal(f.state.history.revision, "rev_note_2");
+
+  // External note edit bumps summary note -> detailCache for c1 must be evicted.
+  idFetches = 0;
+  f.api(async (_m, ep) => {
+    if (ep === "/history?summary=1") {
+      return snapshot("rev_ext", [{ ...a, note: "external" }, b]);
+    }
+    if (ep.startsWith("/history?ids=")) {
+      idFetches += 1;
+      return { items: [{ ...a, note: "external" }] };
+    }
+    return {};
+  });
+  await f.ui.loadHistory();
+  const refreshed = await Promise.all(f.ui.loadDetails(["c1"]));
+  assert.equal(idFetches, 1);
+  assert.equal(refreshed[0].note, "external");
+
+  // renderHistCompare in auto unit mode formats Gbps deltas instead of hardcoding Mbps
+  // and handles real stored `series` arrays (not just precomputed `points`).
+  f.ui.setSpeedUnit("auto");
+  f.ui.openHistCompare("c1");
+  await flush();
+  const dlDelta = f.node("hc-table-body").children[1].children[3].textContent;
+  assert.equal(dlDelta, "-" + f.ui.fmtSpeedUnit(1500));
+  assert.ok(!dlDelta.includes("Mbps"));
+  assert.deepEqual(f.node("hc-svg").children.map(c => c.getAttribute("class")), ["hc-line-a", "hc-line-b"]);
+  f.node("dlg-hist-compare").close();
+
+  // renderHistoryList clears pending listSwap timer and stale leaving state.
+  let nextTimerId = 10;
+  const clearedTimers = [];
+  const origSet = f.window.setTimeout;
+  const origClear = f.window.clearTimeout;
+  f.window.setTimeout = () => ++nextTimerId;
+  f.window.clearTimeout = id => { if (id) clearedTimers.push(id); };
+  try {
+    const many = Array.from({ length: 15 }, (_, idx) => ({
+      id: "m_" + idx, ts: 1000 - idx, provider: "cloudflare", download: { mbps: 500 }, upload: { mbps: 200 }, ping: { latency: 10 }
+    }));
+    f.state.history = snapshot("rev_many", many);
+    f.ui.realRenderHistory();
+    f.node("h-page-next").click();
+    assert.equal(f.node("h-list").dataset.leaving, "next");
+    f.ui.renderHistoryList(many);
+    assert.ok(clearedTimers.includes(nextTimerId));
+    assert.equal(f.node("h-list").dataset.leaving, undefined);
+  } finally {
+    f.window.setTimeout = origSet;
+    f.window.clearTimeout = origClear;
+  }
+
+  // 4. Deferred loadLast() / resync() resolving while a test is starting does not clobber active state.
+  const f2 = fixture(true);
+  f2.state.info = { version: "1.3.0", options: {} };
+  f2.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
+  f2.state.providerId = "cloudflare";
+  let resolveLast, resolveStart;
+  f2.api((_m, ep) => {
+    if (ep === "/history?limit=1") return new Promise(resolve => { resolveLast = resolve; });
+    if (ep === "/test/start") return new Promise(resolve => { resolveStart = resolve; });
+    if (ep === "/state") return new Promise(() => {});
+    return Promise.resolve({ running: false });
+  });
+  const pendingLast = f2.ui.loadLast();
+  f2.ui.startTest(false);
+  assert.equal(f2.state.starting, true);
+  assert.equal(f2.state.lastResult, null);
+  resolveLast({ items: [{ id: "stale_last" }], count: 1 });
+  await pendingLast;
+  assert.equal(f2.state.lastResult, null);
+  resolveStart({ running: true, test: { id: "active_t1", status: "running", phase: "ping" } });
+  await flush();
+  assert.equal(f2.state.running, true);
+  assert.equal(f2.state.test.id, "active_t1");
+
+  const f3 = fixture(true);
+  f3.state.info = { version: "1.3.0", options: {} };
+  f3.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
+  f3.state.providerId = "cloudflare";
+  let resolveState, resolveStart3;
+  f3.api((_m, ep) => {
+    if (ep === "/state" && !resolveState) return new Promise(resolve => { resolveState = resolve; });
+    if (ep === "/state") return new Promise(() => {});
+    if (ep === "/test/start") return new Promise(resolve => { resolveStart3 = resolve; });
+    return Promise.resolve({});
+  });
+  f3.ui.resync();
+  f3.ui.startTest(false);
+  assert.equal(f3.state.starting, true);
+  resolveState({ running: true, test: { id: "stale_external", status: "running", phase: "download" } });
+  await flush();
+  assert.equal(f3.state.starting, true);
+  assert.equal(f3.state.running, false);
+  assert.equal(f3.state.test, null);
+  resolveStart3({ running: true, test: { id: "fresh_t3", status: "running", phase: "ping" } });
+  await flush();
+  assert.equal(f3.state.test.id, "fresh_t3");
+}
+
 (async () => {
   await historyActions();
   await loadingAndDetails();
@@ -614,5 +1235,9 @@ async function uiImprovementsPoint4() {
   await optimizationsAndModules();
   await uiFixesPoint3();
   await uiImprovementsPoint4();
+  await fase1MotorAndFeatures();
+  await fase2NasFeatures();
+  await punto1Y3Completos();
+  await optimizationAndRaceFixes();
   console.log("Web UI regression checks passed.");
 })().catch(error => { console.error(error); process.exitCode = 1; });
