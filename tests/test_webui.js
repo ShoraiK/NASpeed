@@ -653,7 +653,7 @@ async function fase1MotorAndFeatures() {
     { id: "librespeed", name: "LibreSpeed", selectable_servers: true }
   ];
   f.state.info = {
-    version: "1.3.0",
+    version: "1.3.1",
     mode: "platform",
     options: { durations: { quick: 5, standard: 8, long: 15 }, connections: ["auto", "4"], ip_versions: ["auto", "4"], test_modes: ["full", "download", "ping"], history_max: 1000 }
   };
@@ -739,7 +739,7 @@ async function fase2NasFeatures() {
     { id: "librespeed", name: "LibreSpeed", selectable_servers: true }
   ];
   f.state.info = {
-    version: "1.3.0",
+    version: "1.3.1",
     mode: "platform",
     options: {
       durations: { quick: 5, standard: 8, long: 15 },
@@ -993,7 +993,7 @@ async function punto1Y3Completos() {
   assert.equal(fEs.ui.cachedLang(), "de");
 
   // 9. Global keyboard shortcuts (1/2/3/4/R), Monitor tab & input/dialog suppression.
-  f.state.info = { version: "1.3.0", options: {} };
+  f.state.info = { version: "1.3.1", options: {} };
   const monCalls = [];
   f.api(async (_m, ep) => {
     monCalls.push(ep);
@@ -1053,7 +1053,7 @@ async function optimizationAndRaceFixes() {
     { id: "librespeed", name: "LibreSpeed" }
   ];
   f.state.info = {
-    version: "1.3.0",
+    version: "1.3.1",
     options: { durations: { quick: 5, standard: 8 }, connections: ["auto"], ip_versions: ["auto"], history_max: 1000 }
   };
   f.state.settings = {
@@ -1178,7 +1178,7 @@ async function optimizationAndRaceFixes() {
 
   // 4. Deferred loadLast() / resync() resolving while a test is starting does not clobber active state.
   const f2 = fixture(true);
-  f2.state.info = { version: "1.3.0", options: {} };
+  f2.state.info = { version: "1.3.1", options: {} };
   f2.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
   f2.state.providerId = "cloudflare";
   let resolveLast, resolveStart;
@@ -1201,7 +1201,7 @@ async function optimizationAndRaceFixes() {
   assert.equal(f2.state.test.id, "active_t1");
 
   const f3 = fixture(true);
-  f3.state.info = { version: "1.3.0", options: {} };
+  f3.state.info = { version: "1.3.1", options: {} };
   f3.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
   f3.state.providerId = "cloudflare";
   let resolveState, resolveStart3;

@@ -4,6 +4,14 @@ Notable changes in each NASpeed version, newest first. Every 0.x version is a be
 
 Each section opens with a one-line summary that the package build copies into the App Center release note, so keep that line plain text and no longer than 300 characters. The release workflow adds the whole section to the GitHub release notes, which turn every line break into a visible one, so write each paragraph and bullet on a single line.
 
+## 1.3.1
+
+Fixes TerraMaster App Center review finding F11 by removing all residual configuration and runtime data on uninstall while continuing to preserve settings and history across updates.
+
+- Updated `DEBIAN/prerm` and `DEBIAN/postrm` so uninstalling (`remove` or `purge`) removes `data/` (`settings.json`, `history.json`, temporary and corrupt files), `logs/`, `run/`, `webui/`, `.webui.*`, and `/var/api/naspeed.sock`, deletes an empty non-symlink `/usr/local/naspeed` directory, and resets failed systemd unit state while keeping updates (`upgrade`, `failed-upgrade`, `abort-upgrade`) and `deconfigure` non-destructive.
+- Updated `README.md` runtime lifecycle table and uninstall documentation to match full uninstall cleanup and guide users to export CSV or JSON history backups beforehand.
+- Expanded `tests/test_build.py` uninstall lifecycle coverage for full cleanup, symlink safety, empty install directory removal, and upgrade preservation.
+
 ## 1.3.0
 
 Adds Monitor view (scheduled tests, SLA alerts, NIC diagnostics), LAN test, TCP_INFO, Bufferbloat, M-Lab server Mbps, custom LibreSpeed, partial modes, comparison, history filters/trends, inline notes, JSON backup, share card, and keyboard shortcuts.

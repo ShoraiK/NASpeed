@@ -13,7 +13,7 @@ Measure the connection your TerraMaster NAS actually gets — not the one your b
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white">
   <img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-none-2fd08a?style=flat-square">
   <img alt="6 interface languages" src="https://img.shields.io/badge/UI%20languages-6-ffb52e?style=flat-square">
-  <img alt="Version 1.3.0" src="https://img.shields.io/badge/version-1.3.0-fe7d37?style=flat-square">
+  <img alt="Version 1.3.1" src="https://img.shields.io/badge/version-1.3.1-fe7d37?style=flat-square">
   <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-a32d2a?style=flat-square"></a>
 </p>
 
@@ -315,13 +315,13 @@ Latency is sampled with plain TCP connections to the same server and port.
 
 | Path (relative to `/usr/local/naspeed/data/` unless noted) | Purpose | Format | Created when | Growth bound / rotation | Lifecycle |
 |---|---|---|---|---|---|
-| `/usr/local/naspeed/data/` | Container for settings and history | Directory | On start, if missing | Contents listed below | Persistent |
-| `settings.json` | Your settings — including the interface language and the provider of the last test — and the notices you accepted or chose not to see again | JSON, mode `0600` | First time a setting changes (a test with another provider counts) or a notice is accepted | Typically under 1 KB; not a byte quota | Persistent — survives restarts, upgrades and a normal uninstall |
-| `history.json` | Saved test results | JSON, mode `0600` | First saved test, unless history is off; also when history is cleared | Capped by result count (10–1000, default 300), not bytes. A result takes about 1.7 KB: roughly 0.5 MB for 300 or 1.7 MB for 1000; actual sizes vary | Persistent — survives upgrades and a normal uninstall; delete entries or clear it from the History view |
+| `/usr/local/naspeed/data/` | Container for settings and history | Directory | On start, if missing | Contents listed below | Persistent across upgrades; removed on uninstall |
+| `settings.json` | Your settings — including the interface language and the provider of the last test — and the notices you accepted or chose not to see again | JSON, mode `0600` | First time a setting changes (a test with another provider counts) or a notice is accepted | Typically under 1 KB; not a byte quota | Persistent — survives restarts and upgrades; removed on uninstall |
+| `history.json` | Saved test results | JSON, mode `0600` | First saved test, unless history is off; also when history is cleared | Capped by result count (10–1000, default 300), not bytes. A result takes about 1.7 KB: roughly 0.5 MB for 300 or 1.7 MB for 1000; actual sizes vary | Persistent — survives restarts and upgrades; removed on uninstall (export CSV or JSON backup from History beforehand) |
 | `<file>.tmp-<pid>` | Atomic write of `settings.json` or `history.json` | JSON | On every save | One per file being saved; renamed over the target at once | Temporary — leftovers from a crash are removed on start |
 | `<file>.corrupt` | An unreadable `settings.json` or `history.json`, set aside for inspection | As the original | Only if a file cannot be read | At most one per file; replaced if it happens again | Kept for inspection — safe to delete |
-| `/usr/local/naspeed/logs/` | Container for service logs | Directory | On start, if missing | Contents listed below | Persistent |
-| `/usr/local/naspeed/logs/naspeed.log` | Service log | Text: `[time] [level] [component] message` | On start | Rotated at 512 KiB, keeping 2 old files (`.1`, `.2`): about 1.5 MiB total | Persistent, rotated |
+| `/usr/local/naspeed/logs/` | Container for service logs | Directory | On start, if missing | Contents listed below | Persistent across upgrades; removed on uninstall |
+| `/usr/local/naspeed/logs/naspeed.log` | Service log | Text: `[time] [level] [component] message` | On start | Rotated at 512 KiB, keeping 2 old files (`.1`, `.2`): about 1.5 MiB total | Persistent, rotated; removed on uninstall |
 | `/usr/local/naspeed/run/naspeed.sock` | Socket for the TOS platform proxy | Unix socket, mode `0660` | On start | N/A | Removed on stop; a stale one is replaced on start |
 | `/var/api/naspeed.sock` | Link the TOS proxy follows to the socket above | Symbolic link, created by root | On every service start | N/A | Removed on stop |
 | `/usr/local/naspeed/webui/` | The interface files that TOS serves at `/naspeed/` | Directory with static files (HTML, CSS, JS, SVG) | Unpacked from `webui.bz2` by the platform on installation, and again by the package's `postinst` on every upgrade | Fixed, about 170 KB; rewritten on upgrade | Static between upgrades; removed on uninstall |
@@ -343,18 +343,14 @@ disable them. The browser keeps only the theme, a copy of the language (to paint
 
 ### After uninstalling
 
-Uninstalling from the App Center stops the service and removes its systemd unit, the program, the `webui/` folder,
-logs and rotations, temporary and corrupt files, the socket and its proxy link.
+Uninstalling from the App Center (or via `dpkg --remove` / `dpkg --purge`) stops and disables the service and removes its systemd unit, the program, the `webui/` folder, `data/` (`settings.json`, `history.json`, temporary and corrupt files), `logs/` and rotations, `run/`, the socket and its `/var/api/naspeed.sock` proxy link, leaving no residual configuration files or user data behind.
 
-- **Keep configuration** (leave the deletion box unticked) to retain `data/settings.json` and `data/history.json` when present. A reinstall reuses them. Saved measurements can include your public IP and internet provider.
-- **Delete configuration** (tick the box) to erase those two files as well. A reinstall starts with default settings and empty history.
-
-To keep a copy of your results before deleting them, export them from **History**. Updates preserve settings and history. TOS manages its own package records, caches and the `naspeed` system account.
+To keep a copy of your results before uninstalling, export a CSV or JSON backup from **History** beforehand (JSON backups can be re-imported after reinstalling). Updates preserve existing settings and history. TOS manages its own package records, caches and the `naspeed` system account.
 
 ## Versioning
 
 NASpeed uses plain numeric `MAJOR.MINOR.PATCH` versions, the format the TOS App Center compares to offer updates.
-The current version is **1.3.0**. Every version is described in [CHANGELOG.md](CHANGELOG.md).
+The current version is **1.3.1**. Every version is described in [CHANGELOG.md](CHANGELOG.md).
 
 - The 0.x packages used the TOS beta flag. Stable 1.x packages set that flag to `false`.
 - The version is defined once, in [`src/naspeed/__init__.py`](src/naspeed/__init__.py). It appears in Settings,

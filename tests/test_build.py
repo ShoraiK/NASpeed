@@ -307,9 +307,9 @@ class PackageBuildTests(unittest.TestCase):
             self.assertEqual(outside.stat().st_mode & 0o7777, 0o755)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Debian package lifecycle")
-    def test_uninstall_cleans_its_volume_and_honours_retention(self):
+    def test_uninstall_cleans_all_runtime_data_and_preserves_upgrades(self):
         with tempfile.TemporaryDirectory() as temp:
-            base = pathlib.Path(temp)
+            base = pathlib.Path(temp).resolve()
             volume = base / "Volume2" / "@apps" / "naspeed"
             volume.mkdir(parents=True)
             app = base / "naspeed"
@@ -327,37 +327,55 @@ class PackageBuildTests(unittest.TestCase):
             (volume / "data/link").symlink_to(outside)
             (base / "systemctl").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             (base / "systemctl").chmod(0o755)
-            (base / "dpkg-query").write_text('#!/bin/sh\nprintf "%s" "$TEST_SELECTION"\n', encoding="utf-8")
-            (base / "dpkg-query").chmod(0o755)
-            env = dict(os.environ, PATH=str(base) + os.pathsep + os.environ["PATH"], TEST_SELECTION="deinstall")
+            env = dict(os.environ, PATH=str(base) + os.pathsep + os.environ["PATH"])
 
-            def run_hook(name, action):
+            def run_hook(name, action, target=app):
                 source = (ROOT / "packaging/DEBIAN" / name).read_text(encoding="utf-8")
-                source = source.replace("/usr/local/naspeed", str(app)).replace("^/Volume", "^" + temp + "/Volume")
+                source = source.replace("/usr/local/naspeed", str(target)).replace("^/Volume", "^" + str(base) + "/Volume")
                 source = source.replace("/var/api/naspeed.sock", str(socket_link))
                 return subprocess.run(["bash", "-c", source, name, action], env=env, capture_output=True)
 
-            for action in ("upgrade", "failed-upgrade", "abort-upgrade"):
+            for action in ("upgrade", "failed-upgrade", "abort-upgrade", "deconfigure"):
                 for name in ("prerm", "postrm"):
                     self.assertEqual(run_hook(name, action).returncode, 0)
+                self.assertEqual((volume / "data/settings.json").read_text(), "data/settings.json")
+                self.assertEqual((volume / "data/history.json").read_text(), "data/history.json")
                 self.assertTrue((volume / "logs/naspeed.log.1").is_file())
                 self.assertTrue(socket_link.is_symlink())
             for _ in range(2):
                 self.assertEqual(run_hook("prerm", "remove").returncode, 0)
                 self.assertEqual(run_hook("postrm", "remove").returncode, 0)
             self.assertFalse(socket_link.is_symlink())
-            self.assertEqual(sorted(p.name for p in volume.iterdir()), [".userid", "data"])
-            self.assertEqual(sorted(p.name for p in (volume / "data").iterdir()), ["history.json", "settings.json"])
-            self.assertEqual((volume / "data/settings.json").read_text(), "data/settings.json")
-            env["TEST_SELECTION"] = "purge"
+            self.assertEqual(list(volume.iterdir()), [volume / ".userid"])
+            self.assertTrue((outside / "keep").is_file())
+
+            (volume / "data").symlink_to(outside)
             self.assertEqual(run_hook("prerm", "remove").returncode, 0)
+            self.assertEqual(run_hook("postrm", "remove").returncode, 0)
             self.assertFalse((volume / "data").exists())
-            app.unlink()  # dpkg detaches the TOS link before invoking postrm
+            self.assertFalse((volume / "data").is_symlink())
+            self.assertTrue((outside / "keep").is_file())
+
+            app.unlink()  # dpkg or App Center detaches the TOS link before invoking postrm
             for _ in range(2):
+                self.assertEqual(run_hook("postrm", "remove").returncode, 0)
                 self.assertEqual(run_hook("postrm", "purge").returncode, 0)
             self.assertEqual(list(volume.iterdir()), [volume / ".userid"])
+
+            real_app = base / "real_naspeed"
+            for name in ("data", "logs", "run", "webui"):
+                (real_app / name).mkdir(parents=True)
+            (real_app / "data/settings.json").write_text("{}", encoding="utf-8")
+            (real_app / "logs/naspeed.log").write_text("log", encoding="utf-8")
+            (real_app / "run/naspeed.sock").write_text("", encoding="utf-8")
+            (real_app / "webui/index.html").write_text("<html/>", encoding="utf-8")
+            self.assertEqual(run_hook("prerm", "remove", target=real_app).returncode, 0)
+            self.assertEqual(run_hook("postrm", "remove", target=real_app).returncode, 0)
+            self.assertFalse(real_app.exists())
+
             app.symlink_to(outside)
             self.assertNotEqual(run_hook("prerm", "remove").returncode, 0)
+            self.assertNotEqual(run_hook("postrm", "remove").returncode, 0)
             self.assertNotEqual(run_hook("postrm", "purge").returncode, 0)
             self.assertTrue((outside / "keep").is_file())
 
