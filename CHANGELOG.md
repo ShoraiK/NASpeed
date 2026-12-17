@@ -6,14 +6,14 @@ Each section opens with a one-line summary that the package build copies into th
 
 ## 1.3.2
 
-Fixes TerraMaster App Center review finding G7 by removing the opaque full-canvas background from the SVG application icon while keeping it legible on both light and dark backgrounds.
+Removes the opaque full-canvas background from the SVG application icon while keeping it legible on both light and dark backgrounds, and adds an automated transparency check.
 
 - Removed the full-canvas opaque background `<rect>` from `packaging/images/icons/naspeed.svg` and `webui/favicon.svg` (keeping `viewBox="0 0 64 64"` and the existing RJ45 port and LED artwork) and styled the port silhouette with `fill="#0e1410"` and a `stroke="#f5f7f3"` outline so it remains crisp on both light and dark surfaces.
 - Added a `viewBox` and transparent-background guard to `_read_icon()` in `tools/build.py` and matching regression tests in `tests/test_build.py` to prevent opaque full-canvas SVG icons from regressing.
 
 ## 1.3.1
 
-Fixes TerraMaster App Center review finding F11 by removing all residual configuration and runtime data on uninstall while continuing to preserve settings and history across updates.
+Improves uninstall clean-up to remove all residual configuration and runtime data while continuing to preserve settings and history across updates.
 
 - Updated `DEBIAN/prerm` and `DEBIAN/postrm` so uninstalling (`remove` or `purge`) removes `data/` (`settings.json`, `history.json`, temporary and corrupt files), `logs/`, `run/`, `webui/`, `.webui.*`, and `/var/api/naspeed.sock`, deletes an empty non-symlink `/usr/local/naspeed` directory, and resets failed systemd unit state while keeping updates (`upgrade`, `failed-upgrade`, `abort-upgrade`) and `deconfigure` non-destructive.
 - Updated `README.md` runtime lifecycle table and uninstall documentation to match full uninstall cleanup and guide users to export CSV or JSON history backups beforehand.
@@ -70,7 +70,7 @@ Major UX, performance and hardening release: modular web interface, live phase p
 
 Fixed clean installation on TOS 7 by removing private directory creation and ownership changes from the package post-install script, and moved that setup into the systemd service start-up once the storage volume and naspeed account are ready.
 
-- Removed `install -d -o naspeed` for `data/`, `logs/` and `run/` from `DEBIAN/postinst`, which failed clean installations before TOS creates the `naspeed` user and triggered the App Center S13 static check.
+- Removed `install -d -o naspeed` for `data/`, `logs/` and `run/` from `DEBIAN/postinst`, which failed clean installations before TOS creates the `naspeed` user and failed App Center static checks on maintainer-script ownership changes.
 - Moved creation and hardening of `data/` (`0700`), `logs/` (`0700`) and `run/` (`2710`, group `root`) with symlink checks into `naspeed.service`'s start-up preparation, followed by a non-fatal permission check on existing files.
 - Hardened `DEBIAN/prerm` so upgrades do not disable the unit prematurely and `dpkg-query` errors cannot abort removal.
 
