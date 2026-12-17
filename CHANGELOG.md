@@ -4,6 +4,13 @@ Notable changes in each NASpeed version, newest first. Every 0.x version is a be
 
 Each section opens with a one-line summary that the package build copies into the App Center release note, so keep that line plain text and no longer than 300 characters. The release workflow adds the whole section to the GitHub release notes, which turn every line break into a visible one, so write each paragraph and bullet on a single line.
 
+## 1.3.2
+
+Fixes TerraMaster App Center review finding G7 by removing the opaque full-canvas background from the SVG application icon while keeping it legible on both light and dark backgrounds.
+
+- Removed the full-canvas opaque background `<rect>` from `packaging/images/icons/naspeed.svg` and `webui/favicon.svg` (keeping `viewBox="0 0 64 64"` and the existing RJ45 port and LED artwork) and styled the port silhouette with `fill="#0e1410"` and a `stroke="#f5f7f3"` outline so it remains crisp on both light and dark surfaces.
+- Added a `viewBox` and transparent-background guard to `_read_icon()` in `tools/build.py` and matching regression tests in `tests/test_build.py` to prevent opaque full-canvas SVG icons from regressing.
+
 ## 1.3.1
 
 Fixes TerraMaster App Center review finding F11 by removing all residual configuration and runtime data on uninstall while continuing to preserve settings and history across updates.

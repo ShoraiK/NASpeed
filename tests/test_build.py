@@ -384,6 +384,36 @@ class PackageBuildTests(unittest.TestCase):
         self.assertEqual((version, beta), (__version__, BETA))
         self.assertEqual(icon, (ROOT / "webui" / "favicon.svg").read_bytes())
 
+    def test_icon_must_have_valid_viewbox_and_transparent_background(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp_root = pathlib.Path(temp)
+            icon_path = temp_root / "packaging" / "images" / "icons" / "naspeed.svg"
+            icon_path.parent.mkdir(parents=True)
+
+            icon_path.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg"><rect x="1" y="1" width="10" height="10"/></svg>',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(build.BuildError, "viewBox"):
+                build._read_icon(temp_root)
+
+            for bad_svg in (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0e1410"/></svg>',
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="100%" height="100%" fill="#ffffff"/></svg>',
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" style="background-color: #0e1410"><rect x="10" y="10" width="10" height="10"/></svg>',
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64"/></svg>',
+            ):
+                icon_path.write_text(bad_svg, encoding="utf-8")
+                with self.assertRaisesRegex(build.BuildError, "transparent background"):
+                    build._read_icon(temp_root)
+
+            ok_svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="none"/><rect x="10" y="10" width="12" height="8" fill="#2fd08a"/></svg>'
+            icon_path.write_text(ok_svg, encoding="utf-8")
+            self.assertEqual(build._read_icon(temp_root), ok_svg.encode("utf-8"))
+
+        real_icon = build._read_icon(ROOT)
+        self.assertNotIn(b'width="64"', real_icon)
+
     def test_the_package_installs_the_tos_metadata_kept_in_packaging(self):
         # The App Center review compares the repository with the package it receives.
         with tempfile.TemporaryDirectory() as temp, \

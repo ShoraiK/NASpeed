@@ -10,6 +10,7 @@ import ast
 import gzip
 import io
 import json
+import math
 import os
 import pathlib
 import re
@@ -169,6 +170,50 @@ def _validate_python(root: pathlib.Path = ROOT) -> None:
             raise BuildError("Python 3.10 validation failed for %s: %s" % (path, exc)) from exc
 
 
+def _svg_length(raw: str, total: float) -> float | None:
+    text = raw.strip().lower()
+    if not text:
+        return None
+    try:
+        if text.endswith("%"):
+            value = float(text[:-1]) / 100.0 * total
+        else:
+            if text.endswith("px"):
+                text = text[:-2].strip()
+            value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _svg_style(raw: str) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for item in raw.split(";"):
+        if ":" not in item:
+            continue
+        key, val = item.split(":", 1)
+        cleaned = re.sub(r"\s*!important\s*$", "", val.strip(), flags=re.I).lower()
+        props[key.strip().lower()] = cleaned
+    return props
+
+
+def _is_transparent_paint(paint: str) -> bool:
+    if paint in ("none", "transparent"):
+        return True
+    return bool(re.fullmatch(r"(?:rgba|hsla)\([^)]*[,/]\s*0(?:\.0+)?%?\s*\)", paint))
+
+
+def _is_zero_opacity(raw: str) -> bool:
+    text = raw.strip().lower()
+    if not text:
+        return False
+    try:
+        value = float(text[:-1]) / 100.0 if text.endswith("%") else float(text)
+    except ValueError:
+        return False
+    return math.isfinite(value) and value <= 0.0
+
+
 def _read_icon(root: pathlib.Path = ROOT) -> bytes:
     path = root / "packaging" / "images" / "icons" / "naspeed.svg"
     data = path.read_bytes()
@@ -180,6 +225,19 @@ def _read_icon(root: pathlib.Path = ROOT) -> bytes:
         tree = ElementTree.fromstring(data)
     except ElementTree.ParseError as exc:
         raise BuildError("Application icon is not valid XML: %s" % exc) from exc
+    vb_parts = (tree.attrib.get("viewBox") or "").replace(",", " ").split()
+    try:
+        vb_nums = [float(part) for part in vb_parts]
+    except ValueError as exc:
+        raise BuildError("Application icon must declare a valid positive viewBox.") from exc
+    if len(vb_nums) != 4 or not all(math.isfinite(n) for n in vb_nums) or vb_nums[2] <= 0 or vb_nums[3] <= 0:
+        raise BuildError("Application icon must declare a valid positive viewBox.")
+    vb_w, vb_h = vb_nums[2], vb_nums[3]
+    root_style = _svg_style(tree.attrib.get("style", ""))
+    for prop in ("background", "background-color"):
+        bg = root_style.get(prop)
+        if bg and not _is_transparent_paint(bg):
+            raise BuildError("Application icon must have a transparent background.")
     forbidden = {"script", "foreignobject", "iframe", "object", "embed"}
     count = 0
     for element in tree.iter():
@@ -194,6 +252,18 @@ def _read_icon(root: pathlib.Path = ROOT) -> bytes:
                 r"\s*(javascript|vbscript|file|ftp|about|blob):", value, re.I
             ):
                 raise BuildError("Application icon contains an unsafe URL.")
+        if tag == "rect":
+            style = _svg_style(element.attrib.get("style", ""))
+            fill = (style.get("fill") or element.attrib.get("fill", "black")).strip().lower() or "black"
+            opacity = style.get("opacity", element.attrib.get("opacity", "1"))
+            fill_opacity = style.get("fill-opacity", element.attrib.get("fill-opacity", "1"))
+            if not _is_transparent_paint(fill) and not _is_zero_opacity(opacity) and not _is_zero_opacity(fill_opacity):
+                w = _svg_length(style.get("width", element.attrib.get("width", "")), vb_w)
+                h = _svg_length(style.get("height", element.attrib.get("height", "")), vb_h)
+                if w is not None and h is not None and w >= vb_w * 0.9 and h >= vb_h * 0.9:
+                    raise BuildError(
+                        "Application icon must have a transparent background (remove full-canvas opaque <rect>)."
+                    )
     if count > 50:
         raise BuildError("Application icon exceeds the 50-element limit.")
     return data
