@@ -13,7 +13,7 @@ Measure the connection your TerraMaster NAS actually gets — not the one your b
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white">
   <img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-none-2fd08a?style=flat-square">
   <img alt="6 interface languages" src="https://img.shields.io/badge/UI%20languages-6-ffb52e?style=flat-square">
-  <img alt="Version 1.3.2" src="https://img.shields.io/badge/version-1.3.2-fe7d37?style=flat-square">
+  <img alt="Version 1.3.3" src="https://img.shields.io/badge/version-1.3.3-fe7d37?style=flat-square">
   <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-a32d2a?style=flat-square"></a>
 </p>
 
@@ -30,7 +30,7 @@ Measure the connection your TerraMaster NAS actually gets — not the one your b
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/test-dark.png">
-  <img alt="NASpeed after a test: large download, upload and latency figures with their traces, the four providers and the connection details" src=".github/screenshots/test-light.png">
+  <img alt="NASpeed after a test: download, upload and latency figures with Bufferbloat grade and traces, the four providers, server actions and connection details" src=".github/screenshots/test-light.png">
 </picture>
 
 <sub>Screenshots show sample data and follow your light or dark theme.</sub>
@@ -64,7 +64,8 @@ NASpeed runs the test **on the NAS itself**, so the numbers are the ones your NA
 - 📊 **The full picture.** Download, upload, idle latency, jitter and latency under load (bufferbloat), with live traces that show the warm-up apart from the measured window.
 - ⚡ **Built for fast lines.** Parallel connections scale with the speed observed, and every TLS connection gets its own worker process so Python's GIL does not cap multi-gigabit links.
 - 🩺 **Knows when the NAS is the bottleneck.** Every result records the processor load during the measurement and warns when a busy CPU or a CPU quota, not your line, may have held the speed back.
-- 🕘 **History you control.** Keep 10 to 1000 results, page through them, switch history off entirely, filter, delete or export to CSV.
+- 🕘 **History you control.** Keep 10 to 1000 results, page through them, switch history off entirely, combine date/run/provider/server filters, explore hourly/daily trends, add notes, compare two runs, or export/import CSV and JSON backups.
+- 📡 **Monitor & LAN tools.** Schedule periodic tests within a monthly traffic cap, set SLA speed/latency thresholds with webhook alerts, run a direct client-to-NAS LAN test, and inspect network interfaces.
 - 🎨 **Modern interface.** Light and dark themes, a layout that adapts to narrow windows and six languages: English, Español, Français, Deutsch, Português and 中文. Nothing is loaded from the internet — no CDNs, no web fonts.
 - 🔐 **Secure by design.** Access is tied to your TOS session; requests without one are rejected.
 - 🧰 **Command line included.** `naspeed test` and `naspeed providers`, with JSON output for scripting.
@@ -74,10 +75,10 @@ NASpeed runs the test **on the NAS itself**, so the numbers are the ones your NA
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/history-dark.png">
-  <img alt="The NASpeed history view: median download, upload and latency, a bar chart of every test, medians by provider and the list of saved results" src=".github/screenshots/history-light.png">
+  <img alt="The NASpeed history view: medians overall and by provider, combined filters, bar chart with SLA thresholds, hourly/daily trends, and saved results" src=".github/screenshots/history-light.png">
 </picture>
 
-<sub>The history view: medians overall and by provider, one pair of bars per test, and every saved result.</sub>
+<sub>The history view: medians overall and by provider, combined filters, bar chart, hourly/daily trends, and saved results.</sub>
 
 </div>
 
@@ -101,6 +102,17 @@ NASpeed runs the test **on the NAS itself**, so the numbers are the ones your NA
 > `--accept-notice`.
 
 Each provider is a small, self-contained module in [`src/naspeed/providers/`](src/naspeed/providers), so adding another one is straightforward.
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/monitor-dark.png">
+  <img alt="The NASpeed monitor view: scheduled speed tests with monthly budget, SLA thresholds and webhook alerts, local network speed test and NIC link diagnostics" src=".github/screenshots/monitor-light.png">
+</picture>
+
+<sub>The monitor view: scheduled tests, SLA thresholds and webhooks, LAN test, and network interface diagnostics.</sub>
+
+</div>
 
 ## How it works
 
@@ -350,7 +362,7 @@ To keep a copy of your results before uninstalling, export a CSV or JSON backup 
 ## Versioning
 
 NASpeed uses plain numeric `MAJOR.MINOR.PATCH` versions, the format the TOS App Center compares to offer updates.
-The current version is **1.3.2**. Every version is described in [CHANGELOG.md](CHANGELOG.md).
+The current version is **1.3.3**. Every version is described in [CHANGELOG.md](CHANGELOG.md).
 
 - The 0.x packages used the TOS beta flag. Stable 1.x packages set that flag to `false`.
 - The version is defined once, in [`src/naspeed/__init__.py`](src/naspeed/__init__.py). It appears in Settings,

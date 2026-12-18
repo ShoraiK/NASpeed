@@ -653,7 +653,7 @@ async function fase1MotorAndFeatures() {
     { id: "librespeed", name: "LibreSpeed", selectable_servers: true }
   ];
   f.state.info = {
-    version: "1.3.2",
+    version: "1.3.3",
     mode: "platform",
     options: { durations: { quick: 5, standard: 8, long: 15 }, connections: ["auto", "4"], ip_versions: ["auto", "4"], test_modes: ["full", "download", "ping"], history_max: 1000 }
   };
@@ -739,7 +739,7 @@ async function fase2NasFeatures() {
     { id: "librespeed", name: "LibreSpeed", selectable_servers: true }
   ];
   f.state.info = {
-    version: "1.3.2",
+    version: "1.3.3",
     mode: "platform",
     options: {
       durations: { quick: 5, standard: 8, long: 15 },
@@ -993,7 +993,7 @@ async function punto1Y3Completos() {
   assert.equal(fEs.ui.cachedLang(), "de");
 
   // 9. Global keyboard shortcuts (1/2/3/4/R), Monitor tab & input/dialog suppression.
-  f.state.info = { version: "1.3.2", options: {} };
+  f.state.info = { version: "1.3.3", options: {} };
   const monCalls = [];
   f.api(async (_m, ep) => {
     monCalls.push(ep);
@@ -1053,7 +1053,7 @@ async function optimizationAndRaceFixes() {
     { id: "librespeed", name: "LibreSpeed" }
   ];
   f.state.info = {
-    version: "1.3.2",
+    version: "1.3.3",
     options: { durations: { quick: 5, standard: 8 }, connections: ["auto"], ip_versions: ["auto"], history_max: 1000 }
   };
   f.state.settings = {
@@ -1178,7 +1178,7 @@ async function optimizationAndRaceFixes() {
 
   // 4. Deferred loadLast() / resync() resolving while a test is starting does not clobber active state.
   const f2 = fixture(true);
-  f2.state.info = { version: "1.3.2", options: {} };
+  f2.state.info = { version: "1.3.3", options: {} };
   f2.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
   f2.state.providerId = "cloudflare";
   let resolveLast, resolveStart;
@@ -1201,7 +1201,7 @@ async function optimizationAndRaceFixes() {
   assert.equal(f2.state.test.id, "active_t1");
 
   const f3 = fixture(true);
-  f3.state.info = { version: "1.3.2", options: {} };
+  f3.state.info = { version: "1.3.3", options: {} };
   f3.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
   f3.state.providerId = "cloudflare";
   let resolveState, resolveStart3;
@@ -1224,6 +1224,95 @@ async function optimizationAndRaceFixes() {
   assert.equal(f3.state.test.id, "fresh_t3");
 }
 
+async function visualAuditFixes() {
+  // 1. M-Lab privacy notice populates title, body and privacy link without calling /test/start.
+  const f = fixture();
+  f.state.info = { version: "1.3.3", options: {} };
+  f.state.providers = [{
+    id: "mlab",
+    name: "M-Lab NDT7",
+    notice: "mlab_privacy",
+    notice_url: "https://www.measurementlab.net/privacy/",
+    selectable_servers: false
+  }];
+  f.state.providerId = "mlab";
+  f.state.settings = { language: "en", hidden_notices: {} };
+  f.ui.adoptSavedLanguage();
+  f.node("dlg-notice-link").parentElement = { hidden: true };
+  f.ui.startTest(false);
+  assert.equal(f.node("dlg-notice").open, true);
+  assert.equal(f.node("dlg-notice-title").textContent, "M\u2011Lab tests are public");
+  assert.match(f.node("dlg-notice-body").textContent, /public IP address/);
+  assert.equal(f.node("dlg-notice-link").parentElement.hidden, false);
+  assert.equal(f.node("dlg-notice-link").href, "https://www.measurementlab.net/privacy/");
+  assert.equal(f.requests.length, 0);
+
+  // 2. Share card SVG clips overflowing header/footer text cleanly.
+  const longNote = "x".repeat(120);
+  const cardOpen = f.ui.NASpeedFormat.buildShareCardSvg({
+    ts: 1700000000,
+    provider_name: "Ookla Speedtest",
+    server: { sponsor: "Example Fiber", name: "Frankfurt" },
+    download: { mbps: 942.6 },
+    upload: { mbps: 868.4 },
+    ping: { latency: 7.4, jitter: 0.5 },
+    bufferbloat: { grade: "A+", delta_ms: 3.2 },
+    nic: { name: "eth0", speed_mbps: 2500, duplex: "full", mtu: 1500 },
+    client: { isp: "Example ISP", ip: "203.0.113.48" },
+    note: longNote
+  }, { hidePrivacy: false });
+  assert.match(cardOpen, /<clipPath id="card-head-clip">/);
+  assert.match(cardOpen, /<clipPath id="card-foot-clip">/);
+  assert.match(cardOpen, /clip-path="url\(#card-foot-clip\)"/);
+  assert.ok(cardOpen.includes("\u2026"));
+
+  const cardHidden = f.ui.NASpeedFormat.buildShareCardSvg({
+    ts: 1700000000,
+    provider_name: "Ookla Speedtest",
+    server: { sponsor: "Example Fiber", name: "Frankfurt" },
+    download: { mbps: 942.6 },
+    upload: { mbps: 868.4 },
+    ping: { latency: 7.4, jitter: 0.5 },
+    client: { isp: "Example ISP", ip: "203.0.113.48" }
+  }, { hidePrivacy: true });
+  assert.ok(!cardHidden.includes("Example ISP"));
+  assert.ok(!cardHidden.includes("203.0.113.48"));
+
+  // 3. Pinned status sets both data-multi="true" and exact data-count="3".
+  f.node("progress").style = {};
+  f.ui.renderStatus({
+    kind: "saved", status: "done", phase: "done", progress: 1,
+    providerName: "Ookla", server: { sponsor: "ISP", name: "Frankfurt" },
+    down: { value: 942.6 }, up: { value: 868.4 }, ping: { latency: 7.4 }, ts: 1700000000, elapsed: 18
+  });
+  assert.equal(f.node("status-actions").dataset.multi, "true");
+  assert.equal(f.node("status-actions").dataset.count, "3");
+
+  // 4. Monitor network list translates NIC duplex values (full / half / unknown) across locales.
+  const ifacesPayload = {
+    source_ip: "",
+    interfaces: [
+      { name: "eth0", operstate: "up", speed_mbps: 2500, duplex: "full", mtu: 1500, is_default: true, ipv4: ["192.0.2.10"], ipv6: [], warnings: [] },
+      { name: "eth1", operstate: "up", speed_mbps: 100, duplex: "half", mtu: 1500, is_default: false, ipv4: ["198.51.100.11"], ipv6: [], warnings: [] },
+      { name: "eth2", operstate: "down", speed_mbps: null, duplex: "unknown", mtu: 1500, is_default: false, ipv4: [], ipv6: [], warnings: [] }
+    ]
+  };
+  f.api(async (_m, ep) => (ep === "/network" ? ifacesPayload : {}));
+  await f.ui.loadNetwork();
+  const enMeta = f.node("net-ifaces").children.map(r => r.children[0].children[1].textContent).join(" | ");
+  assert.match(enMeta, /full duplex/);
+  assert.match(enMeta, /half duplex/);
+  assert.match(enMeta, /unknown/);
+
+  f.state.settings.language = "es";
+  f.ui.adoptSavedLanguage();
+  await f.ui.loadNetwork();
+  const esMeta = f.node("net-ifaces").children.map(r => r.children[0].children[1].textContent).join(" | ");
+  assert.match(esMeta, /dúplex completo/);
+  assert.match(esMeta, /semidúplex/);
+  assert.match(esMeta, /desconocido/);
+}
+
 (async () => {
   await historyActions();
   await loadingAndDetails();
@@ -1239,5 +1328,6 @@ async function optimizationAndRaceFixes() {
   await fase2NasFeatures();
   await punto1Y3Completos();
   await optimizationAndRaceFixes();
+  await visualAuditFixes();
   console.log("Web UI regression checks passed.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

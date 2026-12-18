@@ -454,6 +454,14 @@
     return palettes[grade] || { bg: "#2a352d", fg: "#ecf1eb" };
   }
 
+  function fitCardText(text, maxChars) {
+    const str = String(text || "");
+    if (str.length <= maxChars) {
+      return str;
+    }
+    return str.slice(0, maxChars - 1).replace(/[\s·,.-]+$/, "") + "\u2026";
+  }
+
   function buildShareCardSvg(result, opts) {
     const o = opts || {};
     const hidePrivacy = o.hidePrivacy !== false;
@@ -467,7 +475,7 @@
     const prov = res.provider_name || res.provider || "NASpeed";
     const srv = o.serverText !== undefined ? o.serverText : serverLabel(res.server);
     const dateStr = o.dateText !== undefined ? o.dateText : (isNumber(res.ts) ? new Date(res.ts * 1000).toISOString().slice(0, 16).replace("T", " ") : "");
-    const headerMeta = joined([prov, srv, dateStr]);
+    const headerMeta = fitCardText(joined([prov, srv, dateStr]), 88);
     const client = res.client || {};
     const bloat = res.bufferbloat && res.bufferbloat.grade ? res.bufferbloat : null;
     const footerParts = [];
@@ -488,22 +496,25 @@
         isNumber(bloat.delta_ms) ? "+" + msFmt(bloat.delta_ms) : ""
       ]);
       const rightParts = [bloatDesc].concat(footerParts);
+      const footText = fitCardText(rightParts.join(" · "), 74);
       footerEls.push(
         '<rect x="42" y="351" width="46" height="30" rx="8" fill="' + pal.bg + '"/>',
         '<text x="65" y="371" text-anchor="middle" fill="' + pal.fg + '" font-family="system-ui,sans-serif" font-size="15" font-weight="700">' + escXml(bloat.grade) + "</text>",
-        '<text x="100" y="371" fill="#d2dad1" font-family="system-ui,sans-serif" font-size="14">' + escXml(rightParts.join(" · ")) + "</text>"
+        '<text x="100" y="371" clip-path="url(#card-foot-clip)" fill="#d2dad1" font-family="system-ui,sans-serif" font-size="14">' + escXml(footText) + "</text>"
       );
     } else {
+      const footText = fitCardText(footerParts.join(" · ") || o.title || "NASpeed", 86);
       footerEls.push(
-        '<text x="48" y="371" fill="#d2dad1" font-family="system-ui,sans-serif" font-size="14">' + escXml(footerParts.join(" · ") || o.title || "NASpeed") + "</text>"
+        '<text x="48" y="371" clip-path="url(#card-foot-clip)" fill="#d2dad1" font-family="system-ui,sans-serif" font-size="14">' + escXml(footText) + "</text>"
       );
     }
     return [
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 420" width="800" height="420">',
+      '<defs><clipPath id="card-head-clip"><rect x="48" y="28" width="708" height="84"/></clipPath><clipPath id="card-foot-clip"><rect x="48" y="340" width="708" height="52"/></clipPath></defs>',
       '<rect width="800" height="420" rx="16" fill="#0e1410"/>',
       '<rect x="28" y="28" width="744" height="84" rx="10" fill="#18211b"/>',
       '<text x="48" y="64" fill="#ecf1eb" font-family="system-ui,sans-serif" font-size="24" font-weight="700">' + escXml(o.title || "NASpeed") + '</text>',
-      '<text x="48" y="92" fill="#afb9b1" font-family="system-ui,sans-serif" font-size="14">' + escXml(headerMeta) + '</text>',
+      '<text x="48" y="92" clip-path="url(#card-head-clip)" fill="#afb9b1" font-family="system-ui,sans-serif" font-size="14">' + escXml(headerMeta) + '</text>',
       '<rect x="28" y="128" width="240" height="196" rx="10" fill="#2fd08a"/>',
       '<text x="48" y="160" fill="#0a130e" font-family="system-ui,sans-serif" font-size="15" font-weight="600">' + escXml(o.downLabel || "Download") + '</text>',
       '<text x="48" y="236" fill="#0a130e" font-family="system-ui,sans-serif" font-size="38" font-weight="700">' + escXml(speedFmt(downVal)) + '</text>',

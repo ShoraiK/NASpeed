@@ -203,6 +203,21 @@
           <button type="button" class="pg" id="h-chart-next" data-i18n-attr="aria-label:hist.chart.next">›</button>
         </div>
       </div>
+      <div class="tile h-table">
+        <table>
+          <caption data-i18n="hist.byprovider">Median by provider</caption>
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="hist.col.provider">Provider</th>
+              <th scope="col" class="num" data-i18n="hist.col.tests">Tests</th>
+              <th scope="col" class="num" data-i18n="hist.col.down">Download</th>
+              <th scope="col" class="num" data-i18n="hist.col.up">Upload</th>
+              <th scope="col" class="num" data-i18n="hist.col.ping">Latency</th>
+            </tr>
+          </thead>
+          <tbody id="h-table-body"></tbody>
+        </table>
+      </div>
       <div class="tile h-trends" id="h-trends" hidden>
         <div class="h-trends-head">
           <div class="h-trends-title">
@@ -229,21 +244,6 @@
           </div>
         </div>
         <p class="note h-trend-note" id="h-trend-note"></p>
-      </div>
-      <div class="tile h-table">
-        <table>
-          <caption data-i18n="hist.byprovider">Median by provider</caption>
-          <thead>
-            <tr>
-              <th scope="col" data-i18n="hist.col.provider">Provider</th>
-              <th scope="col" class="num" data-i18n="hist.col.tests">Tests</th>
-              <th scope="col" class="num" data-i18n="hist.col.down">Download</th>
-              <th scope="col" class="num" data-i18n="hist.col.up">Upload</th>
-              <th scope="col" class="num" data-i18n="hist.col.ping">Latency</th>
-            </tr>
-          </thead>
-          <tbody id="h-table-body"></tbody>
-        </table>
       </div>
       <div class="h-list" id="h-list"></div>
       <nav class="tile h-pager" id="h-pager" data-i18n-attr="aria-label:hist.page.nav" hidden>
@@ -304,7 +304,7 @@
             <span class="note" data-i18n="set.duration">Measurement length</span>
             <select class="field" id="set-sched-duration" name="sched-duration" autocomplete="off" data-i18n-attr="aria-label:set.duration"></select>
           </label>
-          <label class="sched-field">
+          <label class="sched-field sched-full">
             <span class="note" data-i18n="set.sched.budget">Monthly budget (GB)</span>
             <input class="field field-number" id="set-sched-budget" name="sched-budget" type="number" inputmode="numeric" autocomplete="off" min="0" max="10000" step="1" data-i18n-attr="aria-label:set.sched.budget">
           </label>
@@ -605,8 +605,8 @@
           <thead>
             <tr>
               <th scope="col" data-i18n="hist.compare.metric">Metric</th>
-              <th scope="col" class="num" data-i18n="hist.compare.a">A</th>
-              <th scope="col" class="num" data-i18n="hist.compare.b">B</th>
+              <th scope="col" class="num" data-i18n-attr="aria-label:hist.compare.a">A</th>
+              <th scope="col" class="num" data-i18n-attr="aria-label:hist.compare.b">B</th>
               <th scope="col" class="num" data-i18n="hist.compare.delta">Delta</th>
             </tr>
           </thead>

@@ -242,7 +242,8 @@
         const ips = (iface.ipv4 || []).concat(iface.ipv6 || []);
         const metaParts = [t(iface.operstate === "up" ? "set.net.up" : "set.net.down")];
         if (iface.duplex) {
-          metaParts.push(iface.duplex);
+          const duplexKey = "set.net.duplex." + String(iface.duplex).toLowerCase();
+          metaParts.push(has(duplexKey) ? t(duplexKey) : iface.duplex);
         }
         if (iface.mtu) {
           metaParts.push("MTU " + iface.mtu);

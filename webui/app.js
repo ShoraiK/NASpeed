@@ -843,6 +843,7 @@
     $("status-copy").hidden = !canCopy;
     const actionCount = (canCompare ? 1 : 0) + (canUnpin ? 1 : 0) + (canShare ? 1 : 0) + (canCopy ? 1 : 0);
     $("status-actions").dataset.multi = String(actionCount > 1);
+    $("status-actions").dataset.count = String(actionCount);
     $("status-actions").hidden = actionCount === 0;
   }
 
@@ -1707,7 +1708,9 @@
     state.noticeAction = typeof onAccept === "function"
       ? onAccept
       : (hide) => { startTest(true, hide); };
-    $("dlg-notice-body").textContent = has("notice." + provider.notice) ? t("notice." + provider.notice) : "";
+    const base = "notice." + provider.notice;
+    $("dlg-notice-title").textContent = has(base + ".title") ? t(base + ".title") : (provider.name || "");
+    $("dlg-notice-body").textContent = has(base + ".body") ? t(base + ".body") : (has(base) ? t(base) : "");
     const link = $("dlg-notice-link");
     const safe = /^https:\/\//.test(provider.notice_url || "");
     link.parentElement.hidden = !safe;

@@ -4,6 +4,15 @@ Notable changes in each NASpeed version, newest first. Every 0.x version is a be
 
 Each section opens with a one-line summary that the package build copies into the App Center release note, so keep that line plain text and no longer than 300 characters. The release workflow adds the whole section to the GitHub release notes, which turn every line break into a visible one, so write each paragraph and bullet on a single line.
 
+## 1.3.3
+
+Fixes responsive UI, dialog, and localization issues across Test, History, Monitor, Settings, and modals, prevents Test clipping in 1180x680 and embedded TOS views, and refreshes the README screenshots with Monitor views.
+
+- Reordered `.h-table` before `#h-trends` in `webui/index.html` so the history bar chart and *Median by provider* share the same row above Trends, arranged History filters in a compact 2x2 grid with column spacing in `.h-table`, and kept `.h-list-head` column headers single-line.
+- Stacked `.t-server` vertically, compacted embedded and pinned `#status-actions` layouts so the Test board fits 1180x680 without clipping, offset `#gate` below the 40 px TOS bar, matched empty mobile Latency tile height, and fitted the top nav on narrow screens.
+- Fixed M-Lab privacy notice title and body lookups in `openNotice()`, resolved dialog body and mobile header/table clipping in *Compare measurements* and *Compare providers*, prevented `.switch` shrinking on narrow screens, anchored Settings' M-Lab switch below provider descriptions, and added text truncation and SVG `<clipPath>` bounds to share cards.
+- Replaced dangling middot separators on wrapped `.facts` lines with clipped CSS separators, balanced *Monthly budget* and capped *Source IP* width in Monitor, translated NIC duplex labels across all six languages, expanded UI regression tests, and refreshed the README screenshots.
+
 ## 1.3.2
 
 Removes the opaque full-canvas background from the SVG application icon while keeping it legible on both light and dark backgrounds, and adds an automated transparency check.
