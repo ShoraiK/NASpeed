@@ -405,12 +405,12 @@
           return true;
         },
         (error) => {
-          if (onError) {
-            onError(error);
-          }
           if (!state.gate && seq === saveSeq) {
             flash(t("set.failed"));
             syncSettings();
+          }
+          if (onError) {
+            onError(error);
           }
           return false;
         }

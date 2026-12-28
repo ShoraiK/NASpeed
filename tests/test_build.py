@@ -212,61 +212,104 @@ class PackageBuildTests(unittest.TestCase):
             with self.assertRaisesRegex(build.BuildError, "SOURCE_DATE_EPOCH"):
                 build._build_timestamp(ROOT)
 
-    @unittest.skipUnless(
-        os.name == "posix" and all(shutil.which(tool) for tool in ("bash", "tar", "bzip2")),
-        "the install script needs bash, tar and bzip2",
-    )
-    def test_postinst_refreshes_the_web_interface_only_on_upgrade(self):
-        script = (ROOT / "packaging" / "DEBIAN" / "postinst").read_text(encoding="utf-8")
+    def test_webui_sync_refreshes_only_when_changed_and_enforces_safety(self):
+        from naspeed import webui_sync
+
         archive = build._webui_archive(ROOT, "9.9.9", 0)
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:bz2") as webui:
+            shipped = sorted(webui.getnames())
+
         with tempfile.TemporaryDirectory() as temp:
             temp = pathlib.Path(temp)
-            stubs = temp / "stubs"
-            stubs.mkdir()
-            (stubs / "systemctl").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            (stubs / "systemctl").chmod(0o755)
-            env = dict(os.environ, PATH=str(stubs) + os.pathsep + os.environ["PATH"])
 
-            def run_postinst(app_dir):
-                patched = temp / "postinst"
-                local_script = script.replace("/usr/local/naspeed", str(app_dir))
-                patched.write_text(local_script, encoding="utf-8")
-                return subprocess.run(["bash", str(patched), "configure"], env=env,
-                                      capture_output=True, text=True, check=False)
+            # Fresh install: webui/ does not exist yet (TOS unpacks it), so sync is a no-op.
+            fresh = temp / "fresh"
+            fresh.mkdir()
+            (fresh / "webui.bz2").write_bytes(archive)
+            self.assertFalse(webui_sync.refresh_webui(str(fresh)))
+            self.assertFalse((fresh / "webui").exists())
+            self.assertEqual(sorted(path.name for path in fresh.iterdir()), ["webui.bz2"])
 
+            # Upgrade: replace stale files, drop obsolete ones, enforce 0644 under umask 0077.
             upgrade = temp / "upgrade"
             (upgrade / "webui").mkdir(parents=True)
             (upgrade / "webui" / "index.html").write_bytes(b"old")
             (upgrade / "webui" / "dropped.js").write_bytes(b"from an older version")
             (upgrade / "webui.bz2").write_bytes(archive)
-            self.assertEqual(run_postinst(upgrade).returncode, 0)
+            old_umask = os.umask(0o077) if os.name == "posix" else None
+            try:
+                self.assertTrue(webui_sync.refresh_webui(str(upgrade)))
+            finally:
+                if old_umask is not None:
+                    os.umask(old_umask)
             index = upgrade / "webui" / "index.html"
             self.assertIn(b"9.9.9", index.read_bytes())
             self.assertGreater(index.stat().st_mtime, 86400)
-            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:bz2") as webui:
-                shipped = sorted(webui.getnames())
+            if os.name == "posix":
+                self.assertEqual(index.stat().st_mode & 0o777, 0o644)
             self.assertEqual(sorted(path.name for path in (upgrade / "webui").iterdir()), shipped)
-            self.assertEqual(sorted(path.name for path in upgrade.iterdir()),
-                             ["webui", "webui.bz2"])
+            self.assertEqual(sorted(path.name for path in upgrade.iterdir()), ["webui", "webui.bz2"])
 
-            fresh = temp / "fresh"
-            fresh.mkdir()
-            (fresh / "webui.bz2").write_bytes(archive)
-            self.assertEqual(run_postinst(fresh).returncode, 0)
-            self.assertFalse((fresh / "webui").exists())
-            self.assertEqual(sorted(path.name for path in fresh.iterdir()), ["webui.bz2"])
+            # Idempotent restart: identical contents cause no rewrite and preserve mtime.
+            old_mtime = 1_700_000_000
+            os.utime(index, (old_mtime, old_mtime))
+            self.assertFalse(webui_sync.refresh_webui(str(upgrade)))
+            self.assertEqual(int(index.stat().st_mtime), old_mtime)
 
+            # Corrupt archive: leave existing webui/ intact with no staging leftovers.
             broken = temp / "broken"
             (broken / "webui").mkdir(parents=True)
             (broken / "webui" / "index.html").write_bytes(b"old")
             (broken / "webui" / "app.js").write_bytes(b"old")
             (broken / "webui.bz2").write_bytes(b"not a bzip2 archive")
-            self.assertEqual(run_postinst(broken).returncode, 0)
+            self.assertFalse(webui_sync.refresh_webui(str(broken)))
             self.assertEqual(sorted(path.name for path in (broken / "webui").iterdir()),
                              ["app.js", "index.html"])
             self.assertEqual((broken / "webui" / "index.html").read_bytes(), b"old")
-            self.assertEqual(sorted(path.name for path in broken.iterdir()),
-                             ["webui", "webui.bz2"])
+            self.assertEqual(sorted(path.name for path in broken.iterdir()), ["webui", "webui.bz2"])
+
+            # Path-traversal member rejected before modifying webui/.
+            evil = temp / "evil"
+            (evil / "webui").mkdir(parents=True)
+            (evil / "webui" / "index.html").write_bytes(b"safe")
+            evil_buf = io.BytesIO()
+            with tarfile.open(fileobj=evil_buf, mode="w:bz2") as tar:
+                for entry_name, payload in (("index.html", b"bad"), ("../escape", b"pwn")):
+                    info = tarfile.TarInfo(entry_name)
+                    info.size = len(payload)
+                    tar.addfile(info, io.BytesIO(payload))
+            (evil / "webui.bz2").write_bytes(evil_buf.getvalue())
+            self.assertFalse(webui_sync.refresh_webui(str(evil)))
+            self.assertEqual((evil / "webui" / "index.html").read_bytes(), b"safe")
+            self.assertFalse((temp / "escape").exists())
+
+            # Symlinked webui/ refused.
+            if os.name == "posix":
+                outside = temp / "outside"
+                outside.mkdir()
+                (outside / "index.html").write_bytes(b"keep")
+                sym = temp / "sym"
+                sym.mkdir()
+                (sym / "webui").symlink_to(outside)
+                (sym / "webui.bz2").write_bytes(archive)
+                self.assertFalse(webui_sync.refresh_webui(str(sym)))
+                self.assertEqual((outside / "index.html").read_bytes(), b"keep")
+
+            # End-to-end invocation through the built zipapp subcommand.
+            zip_dir = temp / "zipapp"
+            zip_dir.mkdir()
+            executable = zip_dir / "naspeed"
+            build._zipapp(ROOT, executable, 1_700_000_000)
+            app_dir = temp / "app_cli"
+            (app_dir / "webui").mkdir(parents=True)
+            (app_dir / "webui" / "index.html").write_bytes(b"old")
+            (app_dir / "webui.bz2").write_bytes(archive)
+            result = subprocess.run(
+                [sys.executable, "-I", str(executable), "refresh-webui", str(app_dir)],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertIn(b"9.9.9", (app_dir / "webui" / "index.html").read_bytes())
 
     def test_maintainer_scripts_do_not_create_data_dirs_or_require_service_user(self):
         for name in build.SCRIPT_NAMES:
@@ -274,7 +317,13 @@ class PackageBuildTests(unittest.TestCase):
             body = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
             self.assertIsNone(re.search(r"\b(?:install\s+-d|mkdir)\b", body), msg=name)
             if name in ("preinst", "postinst"):
-                self.assertIsNone(re.search(r"\bchown\b|-o\s+naspeed\b", body), msg=name)
+                self.assertIsNone(
+                    re.search(
+                        r"\b(?:install\s+-d|mkdir|mktemp|chown|tar|mv|cp|touch|tee)\b|-o\s+naspeed\b|/usr/local/",
+                        body,
+                    ),
+                    msg=name,
+                )
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "POSIX bash required")
     def test_maintainer_scripts_pass_bash_syntax_check(self):

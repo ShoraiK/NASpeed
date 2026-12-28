@@ -13,7 +13,7 @@ Measure the connection your TerraMaster NAS actually gets — not the one your b
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white">
   <img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-none-2fd08a?style=flat-square">
   <img alt="6 interface languages" src="https://img.shields.io/badge/UI%20languages-6-ffb52e?style=flat-square">
-  <img alt="Version 1.3.3" src="https://img.shields.io/badge/version-1.3.3-fe7d37?style=flat-square">
+  <img alt="Version 1.3.4" src="https://img.shields.io/badge/version-1.3.4-fe7d37?style=flat-square">
   <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-a32d2a?style=flat-square"></a>
 </p>
 
@@ -336,10 +336,11 @@ Latency is sampled with plain TCP connections to the same server and port.
 | `/usr/local/naspeed/logs/naspeed.log` | Service log | Text: `[time] [level] [component] message` | On start | Rotated at 512 KiB, keeping 2 old files (`.1`, `.2`): about 1.5 MiB total | Persistent, rotated; removed on uninstall |
 | `/usr/local/naspeed/run/naspeed.sock` | Socket for the TOS platform proxy | Unix socket, mode `0660` | On start | N/A | Removed on stop; a stale one is replaced on start |
 | `/var/api/naspeed.sock` | Link the TOS proxy follows to the socket above | Symbolic link, created by root | On every service start | N/A | Removed on stop |
-| `/usr/local/naspeed/webui/` | The interface files that TOS serves at `/naspeed/` | Directory with static files (HTML, CSS, JS, SVG) | Unpacked from `webui.bz2` by the platform on installation, and again by the package's `postinst` on every upgrade | Fixed, about 170 KB; rewritten on upgrade | Static between upgrades; removed on uninstall |
+| `/usr/local/naspeed/webui/` | The interface files that TOS serves at `/naspeed/` | Directory with static files (HTML, CSS, JS, SVG) | Unpacked from `webui.bz2` by the platform on installation, and refreshed idempotently on service start-up after upgrades | Fixed, about 170 KB; rewritten on upgrade | Static between upgrades; removed on uninstall |
 
 Inside TOS the platform, not the NASpeed service, serves the interface from that `webui/` folder. The platform only
-unpacks it on a fresh installation, which is why `postinst` refreshes it on upgrades. It sends those files without
+unpacks it on a fresh installation, which is why the service refreshes it from `webui.bz2` at start-up when the files
+differ (leaving `postinst` limited to `systemctl` calls and avoiding disk writes on normal restarts). It sends those files without
 `Cache-Control`, so a browser may keep an old copy after an upgrade; the interface then notices that its version
 differs from the service's and reloads itself once. NASpeed creates no cache
 or files in `/tmp`, its measurement workers write no application data, and the command line keeps its results in
@@ -362,7 +363,7 @@ To keep a copy of your results before uninstalling, export a CSV or JSON backup 
 ## Versioning
 
 NASpeed uses plain numeric `MAJOR.MINOR.PATCH` versions, the format the TOS App Center compares to offer updates.
-The current version is **1.3.3**. Every version is described in [CHANGELOG.md](CHANGELOG.md).
+The current version is **1.3.4**. Every version is described in [CHANGELOG.md](CHANGELOG.md).
 
 - The 0.x packages used the TOS beta flag. Stable 1.x packages set that flag to `false`.
 - The version is defined once, in [`src/naspeed/__init__.py`](src/naspeed/__init__.py). It appears in Settings,

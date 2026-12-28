@@ -1834,6 +1834,110 @@ class OptimizationAndRaceTests(AppCase):
             netutil._bound_openers.clear()
             netutil._bound_openers.update(orig_bound)
 
+    def test_rework_134_ipv4_mapped_guards_scheduler_scope_and_http_hygiene(self):
+        # 1. IPv4-mapped IPv6 loopback/unspecified/multicast rejected by sla and netinfo.
+        self.assertTrue(sla._is_forbidden_ip("::ffff:127.0.0.1"))
+        self.assertTrue(sla._is_forbidden_ip("::ffff:0.0.0.0"))
+        self.assertTrue(sla._is_forbidden_ip("::ffff:224.0.0.1"))
+        url_val, url_err = sla.validate_webhook_url("http://[::ffff:127.0.0.1]/hook")
+        self.assertIsNone(url_val)
+        self.assertIsNotNone(url_err)
+        for bad_src in ("::ffff:127.0.0.1", "::ffff:0.0.0.0", "::ffff:224.0.0.1"):
+            ip_val, _fam, err = netinfo.validate_source_ip(bad_src)
+            self.assertIsNone(ip_val)
+            self.assertIsNotNone(err)
+        self.assertIsNone(netinfo._filter_usable_ip(socket.AF_INET6, "::ffff:127.0.0.1"))
+
+        # send_webhook forwards source_ip onto the pinned Endpoint.
+        seen_endpoints = []
+
+        class FakeConn:
+            def __init__(self, endpoint, timeout=10.0, verify=True):
+                seen_endpoints.append(endpoint)
+
+            def connect(self):
+                pass
+
+            def request(self, *_args, **_kwargs):
+                pass
+
+            def getresponse(self):
+                return mock.Mock(status=204, read=lambda _n: b"")
+
+            def close(self):
+                pass
+
+        with mock.patch("naspeed.engine.netutil.resolve", return_value=[(socket.AF_INET, "203.0.113.10")]), \
+                mock.patch("naspeed.engine.netutil.PinnedHTTPConnection", FakeConn):
+            body, hdrs = sla.format_payload({}, "generic", event="test")
+            out = sla.send_webhook("https://hooks.example.com/1", body, hdrs, source_ip="192.0.2.44")
+        self.assertTrue(out["ok"])
+        self.assertEqual(seen_endpoints[0].source_ip, "192.0.2.44")
+
+        # 2. Unrelated settings do not reset scheduler next_run_ts or deferred_count.
+        now_val = [1_700_000_000.0]
+        self.call("POST", "/api/settings", {
+            "schedule_enabled": True, "schedule_provider": "cloudflare", "schedule_interval_hours": 6,
+        })
+        sched = scheduler.Scheduler(
+            self.cfg, self.store, self.runner, self.app.registry,
+            busy_check=lambda: (True, "cpu_busy"), now_fn=lambda: now_val[0],
+        )
+        self.app.scheduler = sched
+        now_val[0] += scheduler.INITIAL_GRACE + 1
+        self.assertEqual(sched.run_once(), "deferred")
+        deferred_next = sched.status()["next_run_ts"]
+        deferred_count = sched.status()["deferred_count"]
+        self.assertEqual(deferred_count, 1)
+
+        st_lang, _, _ = self.call("POST", "/api/settings", {"language": "es", "sla_download_mbps": 500})
+        self.assertEqual(st_lang, 200)
+        self.assertEqual(sched.status()["next_run_ts"], deferred_next)
+        self.assertEqual(sched.status()["deferred_count"], deferred_count)
+
+        # Changing a schedule setting still recomputes next_run_ts.
+        st_int, _, _ = self.call("POST", "/api/settings", {"schedule_interval_hours": 12})
+        self.assertEqual(st_int, 200)
+        self.assertNotEqual(sched.status()["next_run_ts"], deferred_next)
+
+        # 3. Changing default_provider to M-Lab while scheduler inherits default_provider requires notice.
+        self.call("POST", "/api/settings", {"schedule_provider": "", "default_provider": "cloudflare"})
+        st_mlab, mlab_err, _ = self.call("POST", "/api/settings", {"default_provider": "mlab"})
+        self.assertEqual((st_mlab, mlab_err["error"], mlab_err["notice"]), (412, "notice_required", "mlab_privacy"))
+
+        # 4. Malformed Origin header, /api/* 405 Allow header, static 405 Allow, and pre-body Cache-Control.
+        bad_origin_hdrs = email.message.Message()
+        bad_origin_hdrs["Host"] = "127.0.0.1:18321"
+        bad_origin_hdrs["X-Requested-With"] = "NASpeed"
+        bad_origin_hdrs["Origin"] = "http://[::1"
+        tcp_cfg = Config(dev=False, platform_auth=True, allow_remote=False)
+        req_bad_post = httpd.Request("POST", "/api/settings", {}, bad_origin_hdrs, b"{}", "tcp", "127.0.0.1")
+        denied_post = auth.check_api(req_bad_post, tcp_cfg)
+        self.assertIsNotNone(denied_post)
+        self.assertEqual(denied_post.status, 403)
+
+        req_bad_get = httpd.Request("GET", "/api/info", {}, bad_origin_hdrs, b"", "tcp", "127.0.0.1")
+        self.assertEqual(self.app._same_origin(req_bad_get), "")
+
+        st_405, _, resp_405 = self.call("GET", "/api/test/start")
+        self.assertEqual(st_405, 405)
+        self.assertIn("POST", resp_405.headers.get("Allow", ""))
+        self.assertIn("OPTIONS", resp_405.headers.get("Allow", ""))
+
+        req_static_del = httpd.Request("DELETE", "/index.html", {}, email.message.Message(), b"", "unix", "")
+        resp_static = self.app.handle(req_static_del)
+        self.assertEqual(resp_static.status, 405)
+        self.assertEqual(resp_static.headers.get("Allow"), "GET, HEAD, OPTIONS")
+        self.assertEqual(resp_static.headers.get("Cache-Control"), "no-store")
+
+        pre_hdrs = email.message.Message()
+        pre_hdrs["Origin"] = "http://127.0.0.1"
+        pre_hdrs["Host"] = "127.0.0.1"
+        pre_denied = self.app.check_pre_body("POST", "/api/lan/up", pre_hdrs, "unix", "")
+        self.assertEqual(pre_denied.status, 401)
+        self.assertEqual(pre_denied.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(pre_denied.headers.get("Access-Control-Allow-Origin"), "http://127.0.0.1")
+
 
 if __name__ == "__main__":
     unittest.main()

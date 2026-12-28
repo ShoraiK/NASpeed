@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 NASpeed contributors
 # SPDX-License-Identifier: GPL-3.0-only
-"""Entry point: ``naspeed [serve|test|providers|worker]``."""
+"""Entry point: ``naspeed [serve|test|providers|worker|refresh-webui]``."""
 
 from __future__ import annotations
 
@@ -14,6 +14,11 @@ def main(argv=None):
         from .engine.transfer import worker_main
 
         return worker_main()
+
+    if argv[:1] == ["refresh-webui"]:
+        from .webui_sync import main as refresh_main
+
+        return refresh_main(argv[1:])
 
     from .config import build_parser, load_config
 

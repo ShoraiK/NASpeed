@@ -1537,7 +1537,7 @@
     return {
       ts: item.ts,
       provider: item.provider,
-      provider_name: item.providerName || item.provider,
+      provider_name: item.provider_name || item.providerName || item.provider,
       server: item.server,
       client: item.client,
       ping: item.ping,
@@ -2341,10 +2341,12 @@
         showView("settings");
       } else if ((event.key === "r" || event.key === "R") && state.view === "test") {
         event.preventDefault();
-        if (state.running) {
-          stopTest();
-        } else {
-          startTest(false);
+        if (!$("action").disabled) {
+          if (state.running) {
+            stopTest();
+          } else {
+            startTest(false);
+          }
         }
       }
     });

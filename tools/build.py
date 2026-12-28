@@ -293,9 +293,9 @@ def _validate_package_sources(root: pathlib.Path = ROOT) -> tuple[str, bool, byt
                 line for line in path.read_text(encoding="utf-8").splitlines()
                 if not line.lstrip().startswith("#")
             )
-            if re.search(r"\b(?:install\s+-d|mkdir|chown)\b|-o\s+naspeed\b", body):
+            if re.search(r"\b(?:install\s+-d|mkdir|mktemp|chown|tar|mv|cp|touch|tee)\b|-o\s+naspeed\b|/usr/local/", body):
                 raise BuildError(
-                    "Maintainer script %s must not create runtime directories or require the service user." % name
+                    "Maintainer script %s must not write to the install path, create directories or require the service user." % name
                 )
     service = root / "packaging" / "init.d" / "naspeed.service"
     service_text = service.read_text(encoding="utf-8")
@@ -310,9 +310,10 @@ def _validate_package_sources(root: pathlib.Path = ROOT) -> tuple[str, bool, byt
     ):
         if directive not in service_text:
             raise BuildError("Systemd unit is missing required directive: %s." % directive)
-    privileged = [line for line in service_text.splitlines() if re.match(r"^Exec\w*=\+", line)]
+    privileged = [line for line in service_text.splitlines() if re.match(r"^Exec\w*=[-!@:]*\+", line)]
     if privileged != [
         "ExecStartPre=+/bin/sh -ec 'for d in data logs run; do [ ! -L \"$d\" ] || exit 1; done; mkdir -p data logs run && chown naspeed:root data logs run && chmod 0700 data logs && chmod 2710 run'",
+        "ExecStartPre=-+/usr/bin/python3 -I /usr/local/naspeed/bin/naspeed refresh-webui",
         "ExecStartPre=+/bin/mkdir -p -m 0755 /var/api",
         "ExecStartPre=+/bin/ln -sfnT /usr/local/naspeed/run/naspeed.sock /var/api/naspeed.sock",
         "ExecStopPost=+/bin/rm -f /var/api/naspeed.sock",

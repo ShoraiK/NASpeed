@@ -928,6 +928,7 @@
       historyFeedback();
       deps.api("GET", "/history").then((data) => {
         if (state.view !== "history" || state.gate) {
+          state.historyNotice = "";
           return;
         }
         const items = format.filterHistory(data.items || [], filters);
@@ -954,6 +955,7 @@
       historyFeedback();
       deps.api("GET", "/history").then((data) => {
         if (state.view !== "history" || state.gate) {
+          state.historyNotice = "";
           return;
         }
         const payload = {

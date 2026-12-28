@@ -33,6 +33,9 @@ def _is_forbidden_ip(ip_text):
         addr = ipaddress.ip_address(str(ip_text or "").split("%", 1)[0])
     except ValueError:
         return True
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
     return addr.is_loopback or addr.is_unspecified or addr.is_multicast
 
 
@@ -271,16 +274,18 @@ def format_payload(result, fmt="generic", *, event="result"):
     }
 
 
-def send_webhook(url, payload_bytes, headers, timeout=WEBHOOK_TIMEOUT, *, allow_loopback=False):
+def send_webhook(url, payload_bytes, headers, timeout=WEBHOOK_TIMEOUT, *, allow_loopback=False, source_ip=""):
     """Send a single webhook POST using a pinned resolved IP without redirects."""
     cleaned, err = _validate_webhook_url(url, allow_loopback=allow_loopback)
     if err or not cleaned:
         return {"ok": False, "status": 0, "error": err or "webhook URL is required"}
 
+    src = str(source_ip or "").strip()
     parts = urllib.parse.urlsplit(cleaned)
     port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
-        addrs = netutil.resolve(parts.hostname, port, "auto")
+        eff_ver = netutil.effective_ip_version("auto", src) if src else "auto"
+        addrs = netutil.resolve(parts.hostname, port, eff_ver)
     except netutil.NetError as exc:
         return {"ok": False, "status": 0, "error": str(exc)[:200]}
 
@@ -298,7 +303,7 @@ def send_webhook(url, payload_bytes, headers, timeout=WEBHOOK_TIMEOUT, *, allow_
     last_err = None
     conn = None
     for family, ip in addrs:
-        endpoint = netutil.Endpoint(parts.scheme, parts.hostname, port, ip, family)
+        endpoint = netutil.Endpoint(parts.scheme, parts.hostname, port, ip, family, src)
         candidate = netutil.PinnedHTTPConnection(endpoint, timeout=timeout, verify=True)
         try:
             candidate.connect()
@@ -334,6 +339,7 @@ def dispatch_async(result, settings, event="result"):
         return None
     url = str(settings.get("webhook_url") or "")
     fmt = str(settings.get("webhook_format") or "generic")
+    src = str(settings.get("source_ip") or "").strip()
     res_copy = dict(result) if isinstance(result, dict) else {}
     if not _WEBHOOK_SLOTS.acquire(blocking=False):
         logger.warning("webhook queue busy; dropping notification (%s)", mask_url(url))
@@ -342,7 +348,7 @@ def dispatch_async(result, settings, event="result"):
     def worker():
         try:
             body, hdrs = format_payload(res_copy, fmt, event=event)
-            outcome = send_webhook(url, body, hdrs)
+            outcome = send_webhook(url, body, hdrs, source_ip=src) if src else send_webhook(url, body, hdrs)
             if not outcome.get("ok"):
                 logger.warning("webhook delivery failed (%s): %s",
                                mask_url(url), outcome.get("error") or outcome.get("status"))

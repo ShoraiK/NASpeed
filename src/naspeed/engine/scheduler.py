@@ -73,6 +73,18 @@ def _effective_provider(settings, registry):
     return next(iter(registry.values()), None)
 
 
+def _schedule_key(settings):
+    return (
+        bool(settings.get("schedule_enabled")),
+        int(settings.get("schedule_interval_hours") or 6),
+        str(settings.get("schedule_provider") or settings.get("default_provider") or ""),
+        str(settings.get("schedule_server") or ""),
+        str(settings.get("schedule_mode") or "full"),
+        str(settings.get("schedule_duration") or "quick"),
+        int(settings.get("schedule_monthly_budget_gb") or 0),
+    )
+
+
 def build_status(store, registry, runtime=None, now=None):
     """Return a status snapshot combining persisted schedule settings and runtime state."""
     settings = store.get_settings()
@@ -132,6 +144,7 @@ class Scheduler:
         self._last_reason = ""
         self._deferred_count = 0
         self._enabled = False
+        self._schedule_key = None
         self._recompute_next(initial=True)
 
     def _recompute_next(self, now=None, *, initial=False):
@@ -140,9 +153,13 @@ class Scheduler:
         except StorageError:
             return
         now = float(self._now() if now is None else now)
-        enabled = bool(settings.get("schedule_enabled"))
-        interval_sec = int(settings.get("schedule_interval_hours") or 6) * 3600
+        key = _schedule_key(settings)
+        enabled = key[0]
+        interval_sec = key[1] * 3600
         with self._lock:
+            if not initial and key == self._schedule_key:
+                return
+            self._schedule_key = key
             was_enabled = self._enabled
             self._enabled = enabled
             if not enabled:

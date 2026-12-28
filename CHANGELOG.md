@@ -4,6 +4,18 @@ Notable changes in each NASpeed version, newest first. Every 0.x version is a be
 
 Each section opens with a one-line summary that the package build copies into the App Center release note, so keep that line plain text and no longer than 300 characters. The release workflow adds the whole section to the GitHub release notes, which turn every line break into a visible one, so write each paragraph and bullet on a single line.
 
+## 1.3.4
+
+Moves upgrade web UI refresh from the Debian post-install script to service startup, adds dynamic Ping stability bars, tightens scheduler and network guards, improves HTTP/API hygiene, and fixes UI edge cases.
+
+- Moved idempotent `webui.bz2` upgrade synchronization into `src/naspeed/webui_sync.py` (`refresh-webui` subcommand launched via `ExecStartPre=-+` in `packaging/init.d/naspeed.service`), leaving `DEBIAN/postinst` with only `systemctl` commands and strengthening static checks in `tools/build.py` and `tests/test_build.py`.
+- Updated `drawPing` in `webui/charts.js` to render all samples dynamically during Ping stability tests (20/40/75 samples) instead of capping at 12 bars.
+- Preserved specific save-error messages (such as unaccepted notice errors on scheduled tests) by running `onError` after `syncSettings()` in `webui/settings.js`.
+- Scoped scheduler next-run recomputation in `src/naspeed/engine/scheduler.py` to schedule-related settings only, and enforced privacy-notice consent when changing `default_provider` while the scheduler inherits it.
+- Hardened anti-loopback checks against IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`, `::ffff:0.0.0.0`, `::ffff:224.0.0.1`) in `src/naspeed/engine/sla.py` and `src/naspeed/engine/netinfo.py`, and honored `source_ip` on outbound webhook delivery.
+- Handled malformed `Origin` headers cleanly without HTTP 500 errors, added `Allow` headers on API and static HTTP 405 responses, and passed oversized pre-body auth rejections through `_finish()` to preserve `Cache-Control: no-store` and CORS headers.
+- Fixed the `R` keyboard shortcut to respect disabled action state, preserved `provider_name` on ping-only share cards, and cleared stale export notices when leaving History during an in-flight CSV or JSON export.
+
 ## 1.3.3
 
 Fixes responsive UI, dialog, and localization issues across Test, History, Monitor, Settings, and modals, prevents Test clipping in 1180x680 and embedded TOS views, and refreshes the README screenshots with Monitor views.

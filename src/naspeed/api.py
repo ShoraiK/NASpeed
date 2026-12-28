@@ -218,7 +218,9 @@ class App:
         """Authenticate oversized requests before reading the request body."""
         if strip_prefix(path).startswith("/api"):
             req = Request(method, path, {}, headers, b"", transport, client_ip)
-            return auth.check_api(req, self.cfg)
+            denied = auth.check_api(req, self.cfg)
+            if denied is not None:
+                return self._finish(req, denied)
         return None
 
     def acquire_request_slot(self, method, path, headers, transport, client_ip):
@@ -254,9 +256,12 @@ class App:
             route = path[4:] or "/"
             handler = self._routes.get((request.method, route))
             if handler is None:
-                known = any(known_route == route for _method, known_route in self._routes)
-                return self._finish(request, Response.error(405 if known else 404,
-                                                            "method_not_allowed" if known else "not_found"))
+                allowed = sorted(m for m, r in self._routes if r == route)
+                if allowed:
+                    resp = Response.error(405, "method_not_allowed")
+                    resp.headers["Allow"] = ", ".join(allowed + ["OPTIONS"])
+                    return self._finish(request, resp)
+                return self._finish(request, Response.error(404, "not_found"))
             try:
                 response = handler(request)
             except ApiError as exc:
@@ -271,7 +276,10 @@ class App:
             if denied is not None:
                 return denied
             return self.static.serve(path)
-        return Response.error(405, "method_not_allowed")
+        resp = Response.error(405, "method_not_allowed")
+        resp.headers["Allow"] = "GET, HEAD, OPTIONS"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     def _finish(self, request, response):
         response.headers.setdefault("Cache-Control", "no-store")
@@ -282,7 +290,11 @@ class App:
         if not origin:
             return ""
         host = request.header("X-Forwarded-Host") or request.header("Host")
-        if urllib.parse.urlsplit(origin).netloc.lower() == host.split(",")[0].strip().lower():
+        try:
+            netloc = urllib.parse.urlsplit(origin).netloc.lower()
+        except ValueError:
+            return ""
+        if netloc == host.split(",")[0].strip().lower():
             return origin
         return ""
 
@@ -561,8 +573,10 @@ class App:
                 if err:
                     raise ApiError(400, "invalid_custom_server", err)
         current = self.store.get_settings()
-        if patch.get("schedule_enabled") is True or (
-            current.get("schedule_enabled") and "schedule_provider" in patch
+        if (
+            patch.get("schedule_enabled") is True
+            or (current.get("schedule_enabled") and "schedule_provider" in patch)
+            or (current.get("schedule_enabled") and not current.get("schedule_provider") and "default_provider" in patch)
         ):
             eff_pid = str(
                 patch.get("schedule_provider", current.get("schedule_provider", ""))
@@ -591,4 +605,6 @@ class App:
         if fmt not in sla.WEBHOOK_FORMATS:
             fmt = settings.get("webhook_format", "generic")
         payload, headers = sla.format_payload({}, fmt, event="test")
-        return Response.json(sla.send_webhook(cleaned, payload, headers))
+        src = str(settings.get("source_ip") or "").strip()
+        outcome = sla.send_webhook(cleaned, payload, headers, source_ip=src) if src else sla.send_webhook(cleaned, payload, headers)
+        return Response.json(outcome)

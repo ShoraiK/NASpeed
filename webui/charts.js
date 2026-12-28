@@ -96,17 +96,22 @@
 
     function drawPing(ping) {
       const svg = $("ping-bars");
-      if (!pingRects) {
+      const values = ping && Array.isArray(ping.values) ? ping.values : [];
+      const count = Math.max(PING_SLOTS, values.length);
+      if (!pingRects || pingRects.length !== count) {
+        svg.textContent = "";
         pingRects = [];
-        for (let i = 0; i < PING_SLOTS; i += 1) {
+        const slot = 120 / count;
+        const barW = +(slot * 0.7).toFixed(3);
+        const pad = slot * 0.15;
+        for (let i = 0; i < count; i += 1) {
           const rect = svgEl("rect");
-          rect.setAttribute("x", String(i * 10 + 1.5));
-          rect.setAttribute("width", "7");
+          rect.setAttribute("x", String(+(i * slot + pad).toFixed(3)));
+          rect.setAttribute("width", String(barW));
           svg.append(rect);
           pingRects.push(rect);
         }
       }
-      const values = ping && Array.isArray(ping.values) ? ping.values : [];
       let top = 1;
       values.forEach((value) => {
         top = Math.max(top, value * 1.15);
@@ -660,6 +665,7 @@
       chartLabel,
       announceChartSelection,
       setChartContext,
+      drawPing,
       drawSkyline,
       drawTrends,
       drawCompareOverlay,

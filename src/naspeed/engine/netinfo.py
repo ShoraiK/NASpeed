@@ -45,11 +45,12 @@ def validate_source_ip(value):
         addr = ipaddress.ip_address(text)
     except ValueError:
         return None, 0, "invalid IP address"
-    if addr.is_loopback:
+    check_addr = addr.ipv4_mapped if getattr(addr, "ipv4_mapped", None) is not None else addr
+    if check_addr.is_loopback:
         return None, 0, "loopback address cannot be used"
-    if addr.is_unspecified:
+    if check_addr.is_unspecified:
         return None, 0, "unspecified address cannot be used"
-    if addr.is_multicast:
+    if check_addr.is_multicast:
         return None, 0, "multicast address cannot be used"
     if addr.version == 6 and addr.is_link_local:
         return None, 0, "link-local IPv6 address cannot be used"
@@ -69,7 +70,8 @@ def _filter_usable_ip(family, raw_ip):
         return None
     if family == socket.AF_INET6 and addr.version != 6:
         return None
-    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+    check_addr = addr.ipv4_mapped if getattr(addr, "ipv4_mapped", None) is not None else addr
+    if check_addr.is_loopback or check_addr.is_unspecified or check_addr.is_multicast:
         return None
     if addr.version == 6 and addr.is_link_local:
         return None

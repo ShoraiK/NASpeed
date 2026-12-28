@@ -103,6 +103,13 @@ def check_network(request, cfg):
     return None
 
 
+def _origin_netloc(origin):
+    try:
+        return urllib.parse.urlsplit(origin).netloc.lower()
+    except ValueError:
+        return None
+
+
 def check_api(request, cfg):
     """Return a Response to send instead of handling the call, or None."""
     if cfg.dev:
@@ -118,6 +125,6 @@ def check_api(request, cfg):
         if request.header("X-Requested-With") != REQUESTED_WITH:
             return Response.error(403, "csrf_check_failed")
         origin = request.header("Origin")
-        if origin and urllib.parse.urlsplit(origin).netloc.lower() != request.header("Host").lower():
+        if origin and _origin_netloc(origin) != request.header("Host").lower():
             return Response.error(403, "csrf_check_failed")
     return None

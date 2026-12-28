@@ -107,7 +107,7 @@ function fixture(options = false) {
     renderHistory = function () { historyLanguage = lang; paint(state.history); };
     confirmDialog = confirm;
     window.testUI = { state, bind, testEnded, loadHistory, exportCsv, clearHistory, showView, renderHistoryList,
-      renderServerRows, drawSkyline, loadDetails, startTest, renderStatus, renderPing, modelFromLive,
+      renderServerRows, drawSkyline, drawPing: ping => charts.drawPing(ping), loadDetails, startTest, renderStatus, renderPing, modelFromLive,
       buildProviders, realConfirmDialog, realRenderControls, realRenderHistory, realRenderRoute, openServers,
       setSpeedUnit, fmtSpeedUnit, renderDirection,
       openCompare, startCompare, formatCompareSummary,
@@ -653,7 +653,7 @@ async function fase1MotorAndFeatures() {
     { id: "librespeed", name: "LibreSpeed", selectable_servers: true }
   ];
   f.state.info = {
-    version: "1.3.3",
+    version: "1.3.4",
     mode: "platform",
     options: { durations: { quick: 5, standard: 8, long: 15 }, connections: ["auto", "4"], ip_versions: ["auto", "4"], test_modes: ["full", "download", "ping"], history_max: 1000 }
   };
@@ -739,7 +739,7 @@ async function fase2NasFeatures() {
     { id: "librespeed", name: "LibreSpeed", selectable_servers: true }
   ];
   f.state.info = {
-    version: "1.3.3",
+    version: "1.3.4",
     mode: "platform",
     options: {
       durations: { quick: 5, standard: 8, long: 15 },
@@ -993,7 +993,7 @@ async function punto1Y3Completos() {
   assert.equal(fEs.ui.cachedLang(), "de");
 
   // 9. Global keyboard shortcuts (1/2/3/4/R), Monitor tab & input/dialog suppression.
-  f.state.info = { version: "1.3.3", options: {} };
+  f.state.info = { version: "1.3.4", options: {} };
   const monCalls = [];
   f.api(async (_m, ep) => {
     monCalls.push(ep);
@@ -1053,7 +1053,7 @@ async function optimizationAndRaceFixes() {
     { id: "librespeed", name: "LibreSpeed" }
   ];
   f.state.info = {
-    version: "1.3.3",
+    version: "1.3.4",
     options: { durations: { quick: 5, standard: 8 }, connections: ["auto"], ip_versions: ["auto"], history_max: 1000 }
   };
   f.state.settings = {
@@ -1178,7 +1178,7 @@ async function optimizationAndRaceFixes() {
 
   // 4. Deferred loadLast() / resync() resolving while a test is starting does not clobber active state.
   const f2 = fixture(true);
-  f2.state.info = { version: "1.3.3", options: {} };
+  f2.state.info = { version: "1.3.4", options: {} };
   f2.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
   f2.state.providerId = "cloudflare";
   let resolveLast, resolveStart;
@@ -1201,7 +1201,7 @@ async function optimizationAndRaceFixes() {
   assert.equal(f2.state.test.id, "active_t1");
 
   const f3 = fixture(true);
-  f3.state.info = { version: "1.3.3", options: {} };
+  f3.state.info = { version: "1.3.4", options: {} };
   f3.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
   f3.state.providerId = "cloudflare";
   let resolveState, resolveStart3;
@@ -1227,7 +1227,7 @@ async function optimizationAndRaceFixes() {
 async function visualAuditFixes() {
   // 1. M-Lab privacy notice populates title, body and privacy link without calling /test/start.
   const f = fixture();
-  f.state.info = { version: "1.3.3", options: {} };
+  f.state.info = { version: "1.3.4", options: {} };
   f.state.providers = [{
     id: "mlab",
     name: "M-Lab NDT7",
@@ -1313,6 +1313,72 @@ async function visualAuditFixes() {
   assert.match(esMeta, /desconocido/);
 }
 
+async function rework134Fixes() {
+  // 1. Dynamic Ping Stability bars expand for 20/40/75 samples and shrink back to 12.
+  const f = fixture();
+  const samples40 = Array.from({ length: 40 }, (_, i) => 10 + (i % 5));
+  f.ui.drawPing({ values: samples40 });
+  assert.equal(f.node("ping-bars").children.length, 40);
+  f.ui.drawPing({ values: [12, 13, 14] });
+  assert.equal(f.node("ping-bars").children.length, 12);
+
+  // 2. Failed saveSetting keeps onError message after syncSettings resets controls.
+  f.state.info = { version: "1.3.4", options: {} };
+  f.state.providers = [{ id: "mlab", name: "M-Lab NDT7", notice: "mlab_privacy" }];
+  f.state.settings = { schedule_enabled: false, schedule_provider: "mlab" };
+  f.state.schedule = { enabled: false, interval_hours: 6, monthly_bytes: 0, monthly_budget_gb: 50 };
+  f.ui.buildSettings();
+  f.api(async () => { throw { code: "notice_required" }; });
+  f.node("set-sched-enabled").click();
+  await flush();
+  assert.equal(f.node("sched-status").textContent, "Run one manual test with this provider and accept its notice before scheduling it.");
+
+  // 3. Pressing R while #action is disabled does not start a test.
+  f.state.view = "test";
+  f.state.providers = [{ id: "cloudflare", name: "Cloudflare" }];
+  f.state.providerId = "cloudflare";
+  let started = false;
+  f.api(async (_m, ep) => {
+    if (ep === "/test/start") started = true;
+    return {};
+  });
+  f.node("action").disabled = true;
+  f.docEvents.keydown({ key: "r", defaultPrevented: false, preventDefault() {} });
+  await flush();
+  assert.equal(started, false);
+
+  // 4. openShare on a ping-only History item preserves provider_name.
+  f.ui.openShare({
+    id: "p1", ts: 1700000000, provider: "mlab", provider_name: "M-Lab NDT7",
+    server: { name: "Madrid" }, ping: { latency: 9.2, jitter: 0.4 }, mode: "ping"
+  });
+  const shareSvg = decodeURIComponent(f.node("share-img").src);
+  assert.ok(shareSvg.includes("M-Lab NDT7"));
+  f.node("dlg-share").close();
+
+  // 5. Leaving History during an in-flight export clears the Exporting notice.
+  f.state.view = "history";
+  f.state.history = snapshot("rev_exp", [old]);
+  let resolveExport;
+  f.api((_m, ep) => (ep === "/history" ? new Promise(resolve => { resolveExport = resolve; }) : Promise.resolve({})));
+  f.ui.exportCsv();
+  assert.ok(f.state.historyNotice.length > 0);
+  f.ui.showView("test");
+  resolveExport({ items: [old] });
+  await flush();
+  assert.equal(f.state.historyNotice, "");
+
+  f.state.view = "history";
+  let resolveJson;
+  f.api((_m, ep) => (ep === "/history" ? new Promise(resolve => { resolveJson = resolve; }) : Promise.resolve({})));
+  f.ui.exportJson();
+  assert.ok(f.state.historyNotice.length > 0);
+  f.ui.showView("test");
+  resolveJson({ items: [old] });
+  await flush();
+  assert.equal(f.state.historyNotice, "");
+}
+
 (async () => {
   await historyActions();
   await loadingAndDetails();
@@ -1329,5 +1395,6 @@ async function visualAuditFixes() {
   await punto1Y3Completos();
   await optimizationAndRaceFixes();
   await visualAuditFixes();
+  await rework134Fixes();
   console.log("Web UI regression checks passed.");
 })().catch(error => { console.error(error); process.exitCode = 1; });
